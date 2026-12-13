@@ -4,7 +4,7 @@
 
 ## 一行安装
 
-适用于使用 systemd 的 **Debian 13 和 Ubuntu 22.04 及以上版本**（x86-64）。、
+适用于使用 systemd 的 **Debian 13 和 Ubuntu 22.04 及以上版本**（x86-64）。
 
 ```bash
 git clone --depth 1 https://github.com/HAKUAGOD/LLM_logsentry.git && sudo sh LLM_logsentry/scripts/quick-install.sh
