@@ -320,7 +320,59 @@ bool remote_log_path(const std::string &path) {
            path == "/var/log/syslog" || path == "/var/log/messages" || path == "/var/log/secure";
 }
 
+void check_source(const json &args) {
+    const auto name = args.value("name", "");
+    const auto path = args.value("path", "");
+    if (!is_hex(args.value("node_key_id", ""), 16) || name.empty() || name.size() > 128 ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos ||
+        (name == "journal" ? !path.empty() : path.empty() || path.front() != '/' ||
+            path.size() > 300 || has_control_character(path) || has_parent_component(path)))
+        throw std::runtime_error("invalid configured source");
+}
+
+void validate_management(const Command &command) {
+    const auto &a = command.args;
+    const auto op = a.value("op", "");
+    const bool jobs = command.action == "jobs" || command.action == "change_job";
+    if (!command.parent_id.empty() || !is_hex(a.value("node_key_id", ""), 16))
+        throw std::runtime_error("one target required");
+    const bool scoped = !jobs && a.contains("name");
+    if (jobs || scoped)
+        check_source(a);
+    if (command.action == "jobs" || command.action == "rules") {
+        if (a.size() != (jobs || scoped ? 4U : 2U) || !a.at("page").is_number_unsigned() ||
+            a.at("page") > 128 || ((jobs || scoped) && a.at("page") == 0))
+            throw std::runtime_error("invalid page");
+        return;
+    }
+    if (command.approval_level != "totp" || !is_hex(a.value("revision", ""), 64))
+        throw std::runtime_error("change requires TOTP and current revision");
+    if (jobs) {
+        const auto id = a.value("job", "");
+        const auto mode = a.value("mode", "");
+        const auto period = a.value("period", "");
+        if (id.empty() || id.size() > 64 ||
+            id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
+            (op != "add" && op != "edit" && op != "remove") || a.size() != 8 ||
+            (mode != "fast" && mode != "balanced" && mode != "deep") ||
+            (period != "hourly" && period != "daily" && period != "weekly" && period != "monthly"))
+            throw std::runtime_error("invalid named job");
+    } else {
+        const bool input = op == "import" || op == "edit" || op == "add";
+        const bool indexed = op != "add" && op != "import";
+        if ((!input && op != "enable" && op != "disable" && op != "remove") ||
+            a.size() != 3U + input + indexed + (scoped ? 2 : 0) || (scoped && op == "import") ||
+            (indexed && (!a.at("index").is_number_unsigned() || a.at("index") >= 128)))
+            throw std::runtime_error("invalid rule operation");
+        if (input)
+            validate_rule_text(a.at("yaml").get<std::string>(), op != "import");
+    }
+}
+
 void validate_action_args(const Command &command) {
+    if (command.action == "jobs" || command.action == "change_job" ||
+        command.action == "rules" || command.action == "change_rules")
+        return validate_management(command);
     if (command.action == "update") {
         if (command.approval_level != "totp" || command.args.size() != 2 ||
             !is_hex(command.args.value("commit", ""), 40) ||
@@ -380,7 +432,9 @@ void validate_action_args(const Command &command) {
     } else if (command.action == "run_now") {
         if (!command.args.empty()) {
             const auto mode = command.args.value("mode", "");
-            if (command.args.size() != 1 || (mode != "fast" && mode != "balanced" && mode != "deep") ||
+            if (command.args.size() == 4)
+                check_source(command.args);
+            if ((command.args.size() != 1 && command.args.size() != 4) || (mode != "fast" && mode != "balanced" && mode != "deep") ||
                 (mode == "deep" && command.approval_level != "totp"))
                 throw std::runtime_error("invalid run mode or missing approval");
         }
@@ -596,7 +650,8 @@ void validate_command_shape(const Command &command, const std::string &expected_
     if (command.server_id != expected_server || command.signature.empty())
         throw std::runtime_error("control command target or signature is invalid");
     const std::set<std::string> actions{"status", "run_now", "latest", "uninstall", "evidence", "notification_test",
-                                       "schedule", "config_patch", "remove", "addlog", "sources", "update"};
+                                       "schedule", "config_patch", "remove", "addlog", "sources", "update",
+                                       "jobs", "change_job", "rules", "change_rules"};
     if (!actions.count(command.action) && !is_log_edit(command.action))
         throw std::runtime_error("control action is not allowlisted");
     if (command.key_id != key_id(controller_key) ||
@@ -625,7 +680,8 @@ void validate_unsigned_command_shape(const Command &command) {
     if (command.approval_level != "none" && command.approval_level != "totp")
         throw std::runtime_error("unsigned control approval level is invalid");
     const std::set<std::string> actions{"status", "run_now", "latest", "uninstall", "evidence", "notification_test",
-                                       "schedule", "config_patch", "remove", "addlog", "sources", "update"};
+                                       "schedule", "config_patch", "remove", "addlog", "sources", "update",
+                                       "jobs", "change_job", "rules", "change_rules"};
     if (!actions.count(command.action) && !is_log_edit(command.action))
         throw std::runtime_error("unsigned control action is not allowlisted");
     validate_action_args(command);

@@ -617,6 +617,33 @@ static void save_config(const std::filesystem::path &config_path, const YAML::No
 #endif
 }
 
+std::size_t validate_rule_text(const std::string &text, bool single) {
+    if (text.empty() || text.size() > 48 * 1024 || text.find('\0') != std::string::npos)
+        throw std::runtime_error("invalid rule file size");
+    const auto docs = YAML::LoadAll(text);
+    if (docs.size() != 1 || (single ? !docs[0].IsMap() : !docs[0].IsSequence()))
+        throw std::runtime_error("expected a single YAML rule or rule list");
+    YAML::Node rules(YAML::NodeType::Sequence);
+    if (single)
+        rules.push_back(docs[0]);
+    else
+        rules = docs[0];
+    for (const auto &item : rules) {
+        if (!item.IsMap())
+            throw std::runtime_error("expected rule mapping");
+        for (const auto &field : item) {
+            if (field.first.as<std::string>() == "exclude") {
+                if (!field.second.IsSequence() || field.second.size() > 128)
+                    throw std::runtime_error("invalid exclusions");
+                for (const auto &name : field.second)
+                    check_text(name.as<std::string>(), "excluded source", 128);
+            } else if (!field.second.IsScalar())
+                throw std::runtime_error("expected scalar rule field");
+        }
+    }
+    return parse_rules(rules).size();
+}
+
 std::string export_rules(const std::filesystem::path &config_path) {
     const auto yaml = YAML::Load(read_config_text(config_path));
     return yaml["rules"] ? YAML::Dump(yaml["rules"]) : defaults;

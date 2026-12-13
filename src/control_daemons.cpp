@@ -424,6 +424,39 @@ json apply_config_patch(const BrokerSettings &settings, const Command &command) 
     const auto config = load_config(settings.logsentry_config);
     std::vector<std::string> changed;
     auto patches = command.args.value("patches", json::array());
+    if (command.action == "change_rules") {
+        const auto &args = command.args;
+        const auto current = export_rules(settings.logsentry_config);
+        if (sha256_hex(current) != args.at("revision"))
+            throw ActionFailure("source_changed", 0);
+        auto rules = YAML::Load(current);
+        const auto op = args.at("op").get<std::string>();
+        const auto scope = args.value("name", "");
+        YAML::Node replacement;
+        if (args.contains("yaml")) {
+            replacement = YAML::Load(args.at("yaml").get<std::string>());
+            if (!scope.empty())
+                replacement["source"] = scope;
+        }
+        if (op == "import")
+            rules = replacement;
+        else if (op == "add")
+            rules.push_back(replacement);
+        else {
+            const auto i = args.at("index").get<unsigned>();
+            if (i >= rules.size() || (!scope.empty() && rules[i]["source"].as<std::string>("*") != scope))
+                throw ActionFailure("source_changed", 0);
+            if (op == "remove")
+                rules.remove(i);
+            else if (op == "edit")
+                rules[i] = replacement;
+            else
+                rules[i]["enabled"] = op == "enable";
+        }
+        validate_rule_text(YAML::Dump(rules), false);
+        yaml["rules"] = rules;
+        changed.push_back("rules");
+    }
     if (control::is_log_edit(command.action)) {
         patches.push_back({{"field", "file_enabled"}, {"name", command.args.at("name")},
                            {"enabled", command.action == "enable_log"}});
@@ -557,12 +590,113 @@ std::string run_auditor(const BrokerSettings &settings, const Command &command) 
         args.insert(args.end(), {"-p", "ReadWritePaths=/var/lib/logsentry /var/log/logsentry /run/logsentry",
                                  "--", settings.logsentry_bin.string(), "run",
                                  settings.logsentry_config.string(), "--force-full", "--summary"});
+        if (command.args.contains("name"))
+            args.insert(args.end(), {"--source", command.args.at("name").get<std::string>()});
         if (command.args.contains("mode"))
             args.insert(args.end(), {"--mode", command.args.at("mode").get<std::string>()});
         else if (command.approval_level != "totp" && load_config(settings.logsentry_config).analysis_mode == "deep")
             throw ActionFailure("deep_requires_totp", 0);
     }
     return run_fixed_program("/usr/bin/systemd-run", args, timeout + 5);
+}
+
+void verify_source(const BrokerSettings &settings, const Command &cmd) {
+    const auto &a = cmd.args;
+    const auto config = load_config(settings.logsentry_config);
+    bool found = a.at("name") == "journal" && a.at("path") == "";
+    bool enabled = found && config.journal_enabled;
+    for (const auto &file : config.files) {
+        if (file.name == "journal" && a.at("name") == "journal")
+            throw ActionFailure("source_changed", 0);
+        if (file.name == a.at("name") && file.path.string() == a.at("path")) {
+            found = true;
+            enabled = file.enabled;
+        }
+    }
+    if (!found || (!enabled && (cmd.action == "run_now" || a.value("op", "") == "add")))
+        throw ActionFailure("source_changed", 0);
+}
+
+json manage_jobs(const Command &cmd) {
+    const auto &a = cmd.args;
+    const auto source = a.at("name").get<std::string>();
+    std::map<std::string, json> jobs;
+    for (const auto &entry : fs::directory_iterator("/etc/systemd/system")) {
+        const auto path = entry.path();
+        const auto stem = path.stem().string();
+        if (path.extension() != ".service" || stem.rfind("logsentry-job-", 0) != 0 ||
+            entry.is_symlink() || !entry.is_regular_file())
+            continue;
+        const auto job = stem.substr(std::strlen("logsentry-job-"));
+        if (!safe_id(job) || job.size() > 64)
+            continue;
+        auto timer = path;
+        timer.replace_extension(".timer");
+        if (fs::is_symlink(timer) || !fs::is_regular_file(timer))
+            continue;
+        const auto service = read_bounded(path, 32768);
+        const auto schedule = read_bounded(timer, 8192);
+        const std::string prefix = "ExecStart=/usr/bin/logsentry run /etc/logsentry/config.yaml --incremental --job ";
+        for (const auto *mode : {"fast", "balanced", "deep"}) {
+            if (service.find("\n" + prefix + job + " --mode " + mode + " --source " + source + "\n") == std::string::npos)
+                continue;
+            for (const auto *period : {"hourly", "daily", "weekly", "monthly"})
+                if (schedule.find(std::string("\nOnCalendar=") + period + "\n") != std::string::npos)
+                    jobs[job] = {{"job", job}, {"period", period}, {"mode", mode}};
+        }
+    }
+    const auto revision = sha256_hex(json(jobs).dump());
+    if (cmd.action == "jobs") {
+        const auto page = a.at("page").get<unsigned>();
+        json items = json::array();
+        std::size_t i = 0;
+        for (const auto &job : jobs)
+            if (i++ / 6 == page - 1)
+                items.push_back(job.second);
+        return {{"items", items}, {"revision", revision}, {"count", jobs.size()}};
+    }
+    const auto id = a.at("job").get<std::string>();
+    const auto op = a.at("op").get<std::string>();
+    if (a.at("revision") != revision || (op == "add") == bool(jobs.count(id)))
+        throw ActionFailure("source_changed", 0);
+    if (op == "add" && jobs.size() >= 128)
+        throw ActionFailure("job_limit", 0);
+    // Use the existing installer in a separate systemd job. The broker stays read-only on unit files.
+    std::vector<std::string> args{"--quiet", "--wait", "--collect", "--unit=logsentry-plan-" + cmd.command_id,
+                                  "-p", "RuntimeMaxSec=45", "--", "/usr/bin/logsentryctl", "schedule", op, id};
+    if (op != "remove")
+        args.insert(args.end(), {a.at("period").get<std::string>(), a.at("mode").get<std::string>(), source});
+    run_fixed_program("/usr/bin/systemd-run", args, 50);
+    return {{"updated", true}};
+}
+
+json list_rules(const BrokerSettings &settings, const Command &cmd) {
+    const auto text = export_rules(settings.logsentry_config);
+    if (text.size() > 48 * 1024)
+        throw ActionFailure("rules_large", 0);
+    const auto page = cmd.args.at("page").get<unsigned>();
+    if (!page)
+        return {{"yaml", text}};
+    const auto rules = YAML::Load(text);
+    json items = json::array();
+    unsigned count = 0;
+    const auto scope = cmd.args.value("name", "");
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+        const auto rule = rules[i];
+        if (!scope.empty() && rule["source"].as<std::string>("*") != scope)
+            continue;
+        if (count++ / 6 != page - 1)
+            continue;
+        const auto kind = rule["mask"] ? "mask" : rule["normalize"] ? "normalize" :
+                          rule["priority"] ? "priority" : rule["context"] ? "context" : "match";
+        const auto value = YAML::Dump(rule);
+        if (value.size() > 6000)
+            throw ActionFailure("rules_large", 0);
+        items.push_back({{"index", i}, {"enabled", rule["enabled"].as<bool>(true)}, {"yaml", value},
+                         {"source", rule["source"].as<std::string>("*")}, {"kind", kind},
+                         {"label", rule["title"].as<std::string>(rule[kind].as<std::string>())}});
+    }
+    return {{"revision", sha256_hex(text)}, {"count", count}, {"items", items}};
 }
 
 CommandResult execute_broker_action(const BrokerSettings &settings, const Command &command) {
@@ -573,7 +707,20 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
     result.status = "ok";
     std::cerr << "task=" << command.command_id << " action=" << command.action << " started\n";
     try {
-        if (command.action == "status") {
+        if (command.args.contains("node_key_id") && command.action != "update" &&
+            command.args.at("node_key_id") != control::key_id(settings.node_public_key))
+            throw ActionFailure("node_changed", 0);
+        if (command.action == "jobs" || command.action == "change_job" ||
+            ((command.action == "run_now" || command.action == "rules" || command.action == "change_rules") &&
+             command.args.contains("name")))
+            verify_source(settings, command);
+        if (command.action == "jobs" || command.action == "change_job")
+            result.data = manage_jobs(command);
+        else if (command.action == "rules")
+            result.data = list_rules(settings, command);
+        else if (command.action == "change_rules")
+            result.data = apply_config_patch(settings, command);
+        else if (command.action == "status") {
             const auto config = load_config(settings.logsentry_config);
             const auto timer = run_fixed_program("/usr/bin/systemctl",
                 {"show", "logsentry.timer", "--property=ActiveState", "--value"}, 10);
@@ -636,8 +783,6 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
                  "apply", command.args.at("commit").get<std::string>(), command.command_id}, 10);
             result.status = "accepted";
         } else if (command.action == "uninstall") {
-            if (command.args.at("node_key_id") != control::key_id(settings.node_public_key))
-                throw ActionFailure("node_changed", 0);
             const auto gateway = YAML::LoadFile(settings.logsentry_config.string())["control"]["gateway"];
             if (fs::exists("/etc/logsentry/keys/controller.key") ||
                 fs::exists("/etc/logsentry/tls/gateway.key") ||
@@ -652,9 +797,6 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
             result.status = "accepted";
             result.data = json::object();
         } else if (command.action == "addlog" || command.action == "config_patch" || control::is_log_edit(command.action)) {
-            if (command.action != "config_patch" &&
-                command.args.at("node_key_id") != control::key_id(settings.node_public_key))
-                throw ActionFailure("node_changed", 0);
             if (command.action == "addlog") {
                 check_remote_log(command.args.at("path").get<std::string>());
                 try {
@@ -1217,6 +1359,11 @@ std::string action_name(const std::string &action) {
     if (action == "disable_log") return "停用日志采集";
     if (action == "remove_log") return "移除采集路径";
     if (action == "log_path") return "请发送日志文件路径";
+    if (action == "jobs") return "查看定时任务";
+    if (action == "change_job") return "修改定时任务";
+    if (action == "rules") return "查看预处理规则";
+    if (action == "change_rules") return "修改预处理规则";
+    if (action == "rule_input") return "等待规则文本或 YAML 文件";
     if (action == "sources") return "查看采集列表";
     return action;
 }
@@ -2006,19 +2153,51 @@ class TelegramClient {
   public:
     explicit TelegramClient(std::string token) : token_(std::move(token)) {}
 
-    json call(const std::string &method, const json &payload, unsigned timeout_seconds = 20) {
+    std::string download_rules(const json &document) {
+        if (document.value("file_size", 0ULL) > 48 * 1024)
+            throw std::runtime_error("file too large");
+        const auto info = call("getFile", {{"file_id", document.at("file_id")}});
+        const auto path = info.value("file_path", "");
+        if (path.empty() || path.front() == '/' || path.find("..") != std::string::npos ||
+            path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-") != std::string::npos ||
+            info.value("file_size", 0ULL) > 48 * 1024)
+            throw std::runtime_error("invalid file");
+        return call("download", {{"path", path}}).get<std::string>();
+    }
+
+    json call(const std::string &method, const json &payload, unsigned timeout_seconds = 20,
+              const std::string &file = {}) {
         CURL *curl = curl_easy_init();
         if (!curl)
             throw std::runtime_error("cannot initialize Telegram client");
         std::string body;
-        const auto url = "https://api.telegram.org/bot" + token_ + "/" + method;
+        const bool download = method == "download";
+        const auto url = download ? "https://api.telegram.org/file/bot" + token_ + "/" + payload.at("path").get<std::string>()
+                                  : "https://api.telegram.org/bot" + token_ + "/" + method;
         const auto encoded = payload.dump();
-        curl_slist *headers = curl_slist_append(nullptr, "Content-Type: application/json");
+        curl_slist *headers = nullptr;
+        curl_mime *form = nullptr;
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-        curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, encoded.c_str());
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(encoded.size()));
+        if (!file.empty()) {
+            form = curl_mime_init(curl);
+            for (const auto &field : payload.items()) {
+                auto *part = curl_mime_addpart(form);
+                curl_mime_name(part, field.key().c_str());
+                const auto value = field.value().is_string() ? field.value().get<std::string>() : field.value().dump();
+                curl_mime_data(part, value.c_str(), value.size());
+            }
+            auto *part = curl_mime_addpart(form);
+            curl_mime_name(part, "document");
+            curl_mime_filename(part, "logsentry-rules.yaml");
+            curl_mime_data(part, file.c_str(), file.size());
+            curl_easy_setopt(curl, CURLOPT_MIMEPOST, form);
+        } else if (!download) {
+            headers = curl_slist_append(nullptr, "Content-Type: application/json");
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            curl_easy_setopt(curl, CURLOPT_POST, 1L);
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, encoded.c_str());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(encoded.size()));
+        }
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(std::max(5U, timeout_seconds)));
@@ -2030,10 +2209,13 @@ class TelegramClient {
         const auto code = curl_easy_perform(curl);
         long status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        curl_mime_free(form);
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
         if (code != CURLE_OK || status < 200 || status >= 300)
             throw std::runtime_error("Telegram API request failed");
+        if (download)
+            return body;
         const auto document = json::parse(body);
         if (!document.value("ok", false))
             throw std::runtime_error("Telegram API rejected request");
@@ -2069,6 +2251,8 @@ constexpr MenuEntry menu[] = {
     {"status", " web01", "查看定时检查、检查周期和 AI 是否开启"},
     {"run", " web01 [fast|balanced|deep]", "现在检查日志，深度检查需动态码"},
     {"result", " web01", "看上次检查结果，不重新检查"},
+    {"jobs", " web01", "选择日志，检查一次或管理多个定时任务"},
+    {"rules", " web01", "查看、编辑和导入导出预处理规则，修改需动态码"},
     {"sources", " web01", "查看日志路径，点按钮启用、停用或移除，修改需动态码"},
     {"addlog", " web01 /var/log/nginx/access.log", "添加日志文件，需动态码"},
     {"schedule", " web01 2h", "改为每两小时检查一次，需动态码"},
@@ -2087,6 +2271,7 @@ class GatewayApp {
         std::int64_t chat_id;
         std::string text;
         json markup;
+        std::string file{};
     };
 
   public:
@@ -2154,7 +2339,11 @@ class GatewayApp {
         }
         for (const auto &reply : replies) {
             try {
-                send_text(reply.chat_id, reply.text, reply.markup);
+                if (reply.file.empty())
+                    send_text(reply.chat_id, reply.text, reply.markup);
+                else
+                    telegram_.call("sendDocument", {{"chat_id", reply.chat_id}, {"caption", reply.text},
+                        {"protect_content", store_.meta("copy:" + std::to_string(reply.chat_id)) != 1}}, 20, reply.file);
             } catch (...) {
                 store_.audit("gateway", "reply_failed", std::to_string(reply.chat_id));
             }
@@ -2244,6 +2433,37 @@ class GatewayApp {
     }
 
   private:
+    static std::string period_name(const std::string &period) {
+        return period == "hourly" ? "每小时" : period == "daily" ? "每天" :
+               period == "weekly" ? "每周" : "每月";
+    }
+
+    static std::string short_label(std::string value) {
+        if (value.size() > 54) {
+            std::size_t end = 54;
+            while ((static_cast<unsigned char>(value[end]) & 0xc0) == 0x80)
+                --end;
+            value.resize(end);
+            value += "…";
+        }
+        return value;
+    }
+
+    static std::string change_description(const std::string &action, const json &args) {
+        const auto op = args.value("op", "");
+        std::string verb = op == "add" ? "新增" : op == "edit" ? "修改" : op == "enable" ?
+                           "启用" : op == "disable" ? "停用" : "删除";
+        if (action == "change_job")
+            return verb + "定时任务 " + args.value("job", "") + "\n" + args.value("name", "") +
+                   " · " + period_name(args.at("period")) + " · " + args.value("mode", "");
+        if (op == "import")
+            return "整套替换此机器的预处理规则，共 " +
+                std::to_string(validate_rule_text(args.at("yaml"), false)) + " 条。旧规则将被覆盖。";
+        return args.value("name", "本机") + " · " + verb + "规则" + (args.contains("index") ?
+            " #" + std::to_string(args.at("index").get<unsigned>() + 1) : "") +
+            (args.contains("yaml") ? "\n" + args.value("yaml", "") : "");
+    }
+
     void reply_to_admin(const control::GatewayServer &server, const Command &command,
                         const CommandResult &result) {
         for (const auto admin : config_.administrators) {
@@ -2256,18 +2476,23 @@ class GatewayApp {
                     {"fingerprint", server.fingerprint}, {"administrator", command.requested_by},
                     {"action", action}, {"args", std::move(args)}}, 300));
             };
+            std::string file_content;
             const auto &data = result.data;
             if (result.status == "error") {
                 text += action_name(command.action) + "失败";
                 const auto code = data.value("exit_status", 0);
                 if (code > 0)
                     text += "（退出码 " + std::to_string(code) + "）";
-                if (result.code == "gateway_protected") {
+                if (result.code == "rules_large")
+                    text += "\n规则超过 Telegram 管理上限，请在目标机器使用 logsentryctl rules。";
+                else if (result.code == "job_limit")
+                    text += "\n每份日志最多 128 个任务。";
+                else if (result.code == "gateway_protected") {
                     text += "\n这台机器是管理网关，不能远程卸载。请登录本机处理。";
                 } else if (result.code == "node_changed")
                     text += "\n机器身份已变更，请核对接入信息。";
                 else if (result.code == "source_changed")
-                    text += "\n配置已变化，本次没有修改。请刷新采集列表后重试。";
+                    text += "\n配置已变化或来源已停用，本次没有修改。请重新打开列表后重试。";
                 else if (result.code == "unsafe_log")
                     text += "\n文件不存在或路径不安全。请检查是否有链接，或目录不是由 root 管理。";
                 else if (result.code == "log_unreadable")
@@ -2303,8 +2528,97 @@ class GatewayApp {
                 text += command.action == "remove_log" ? "已从采集列表移除，原日志文件已保留。" :
                         command.action == "enable_log" ? "已启用，下次检查开始采集。" :
                                                         "已停用，路径已保留，可随时重新启用。";
+            } else if (command.action == "change_job" || command.action == "change_rules") {
+                const bool job = command.action == "change_job";
+                text += "已完成 · " + change_description(command.action, command.args);
+                json refresh = {{"node_key_id", result.key_id}, {"page", 1u}};
+                if (command.args.contains("name")) {
+                    refresh["name"] = command.args.at("name");
+                    refresh["path"] = command.args.at("path");
+                }
+                rows.push_back(json::array({source_button(job ? "查看定时任务" : "查看规则",
+                                                          job ? "jobs" : "rules", refresh)}));
+            } else if (command.action == "rules" && command.args.at("page") == 0) {
+                file_content = data.at("yaml").get<std::string>();
+                validate_rule_text(file_content, false);
+                text += "预处理规则 · 仅含规则。编辑后可用「导入替换」发回来。";
+            } else if (command.action == "jobs" || command.action == "rules") {
+                const bool jobs = command.action == "jobs";
+                const auto page = command.args.at("page").get<unsigned>();
+                const auto count = data.value("count", 0u);
+                json args = command.args;
+                args.erase("page");
+                json nav = json::array();
+                for (auto next : {page - 1, page + 1}) {
+                    if (!next || (next > page && page * 6 >= count))
+                        continue;
+                    auto target = command.args;
+                    target["page"] = next;
+                    nav.push_back(source_button(next < page ? "上一页" : "下一页", command.action, target));
+                }
+                if (jobs) {
+                    text += args.value("name", "") + " · " + std::to_string(count) + " 个专属任务\n" +
+                            args.value("path", "") + "\n点模式只检查一次。点任务可修改周期、模式或删除。";
+                    json once = json::array();
+                    for (const auto *mode : {"fast", "balanced", "deep"}) {
+                        auto run = args;
+                        run["mode"] = mode;
+                        once.push_back(source_button(mode, "run_source", run));
+                    }
+                    rows.push_back(once);
+                    auto scoped = args;
+                    scoped["page"] = 1u;
+                    rows.push_back(json::array({source_button("此日志的专属规则", "rules", scoped)}));
+                    args["revision"] = data.at("revision");
+                    for (const auto &job : data.at("items")) {
+                        auto edit = args;
+                        edit["job"] = job.at("job");
+                        edit["period"] = job.at("period");
+                        edit["mode"] = job.at("mode");
+                        rows.push_back(json::array({source_button(period_name(job.at("period")) + " · " +
+                            job.value("mode", "") + " · " + job.value("job", ""), "job_detail", edit)}));
+                    }
+                    args["op"] = "add";
+                    args["job"] = "tg-" + control::new_id().substr(0, 10);
+                    rows.push_back(json::array({source_button("添加定时任务", "job_period", args),
+                                                source_button("返回采集列表", "sources", json::object())}));
+                } else {
+                    if (args.contains("name"))
+                        text += args.value("name", "") + " · 仅显示专属规则，通用规则仍会生效。\n";
+                    text += "预处理规则 · 共 " + std::to_string(count) +
+                            " 条\n点规则查看内容、启停、编辑或删除。* 表示所有来源。";
+                    args["revision"] = data.at("revision");
+                    for (const auto &item : data.at("items")) {
+                        auto detail = args;
+                        detail["index"] = item.at("index");
+                        detail["page"] = page;
+                        detail["enabled"] = item.at("enabled");
+                        detail["yaml"] = item.at("yaml");
+                        const auto number = std::to_string(item.at("index").get<unsigned>() + 1);
+                        const auto kind = item.value("kind", "");
+                        std::string type = kind == "normalize" ? "归并" : kind == "priority" ? "排序" :
+                                           kind == "mask" ? "脱敏" : kind == "context" ? "采样" : "告警";
+                        rows.push_back(json::array({source_button("规则 " + number + (item.at("enabled") == true ? " · " : " · 已停用 · ") +
+                            type + " · " + short_label(item.value("source", "") + " " + item.value("label", "")),
+                            "rule_detail", detail)}));
+                    }
+                    auto add = args;
+                    add["op"] = "add";
+                    args["op"] = "import";
+                    if (args.contains("name")) {
+                        rows.push_back(json::array({source_button("新增专属规则", "rule_kind", add),
+                            source_button("所有规则和导入导出", "rules", {{"node_key_id", result.key_id}, {"page", 1u}})}));
+                    } else
+                        rows.push_back(json::array({source_button("新增规则", "rule_kind", add),
+                            source_button("导入替换", "rule_input", args),
+                            source_button("导出 YAML", "rules", {{"node_key_id", result.key_id}, {"page", 0u}})}));
+                }
+                if (!nav.empty())
+                    rows.push_back(nav);
             } else if (command.action == "sources") {
                 text += std::string("系统日志采集") + (data.value("journal", false) ? "已开启" : "已暂停");
+                rows.push_back(json::array({source_button("系统日志 · 任务和模式", "jobs",
+                    {{"name", "journal"}, {"path", ""}, {"node_key_id", result.key_id}, {"page", 1u}})}));
                 const auto count = data.value("count", 0u);
                 const auto page = command.args.value("page", 1u);
                 text += "\n已配置 " + std::to_string(count) + " 个日志文件";
@@ -2323,11 +2637,13 @@ class GatewayApp {
                     const json args = {{"name", file.at("name")}, {"path", path}, {"enabled", enabled},
                                        {"node_key_id", result.key_id}};
                     rows.push_back(json::array({
-                        source_button(number + (enabled ? " · 停用" : " · 启用"),
+                        source_button(number + " · 任务和模式", "jobs",
+                                      {{"name", file.at("name")}, {"path", path}, {"node_key_id", result.key_id}, {"page", 1u}}),
+                        source_button(number + (enabled ? " · 停用采集" : " · 启用采集"),
                                       enabled ? "disable_log" : "enable_log", args),
-                        source_button(number + " · 移除", "remove_log", args)}));
+                        source_button(number + " · 移除来源", "remove_log", args)}));
                 }
-                if (!rows.empty())
+                if (rows.size() > 1)
                     text += "\n按编号操作，需动态码。移除只取消采集，不删除文件。";
                 else if (!data.at("files").empty())
                     text += "\n无法在线修改，请确认目标机器已更新。";
@@ -2356,7 +2672,7 @@ class GatewayApp {
                 rows.push_back(json::array({source_button("刷新采集列表", "sources", json::object())}));
             std::lock_guard<std::mutex> guard(reply_mutex_);
             if (replies_.size() < 512)
-                replies_.push_back({admin, std::move(text), rows.empty() ? json() : json{{"inline_keyboard", rows}}});
+                replies_.push_back({admin, std::move(text), rows.empty() ? json() : json{{"inline_keyboard", rows}}, std::move(file_content)});
             return;
         }
     }
@@ -2673,6 +2989,7 @@ class GatewayApp {
         return {{"inline_keyboard", json::array({
             json::array({operation("运行状态", "status"), operation("上次报告", "latest")}),
             json::array({button("各机版本", "/versions"), operation("更新本机", "update")}),
+            json::array({operation("定时任务和模式", "sources"), operation("预处理规则", "rules")}),
             json::array({operation("采集列表", "sources"), operation("添加日志文件", "addlog")}),
             json::array({operation("现在检查日志", "run_now"), operation("验证后检查", "totp_run")}),
             json::array({operation("每 30 分钟检查", "schedule_30m"), operation("每 2 小时检查", "schedule_2h")}),
@@ -2706,6 +3023,15 @@ class GatewayApp {
         }
         if (totp) {
             store_.set_pending(administrator, command);
+            if (action == "change_job" || action == "change_rules") {
+                auto detail = change_description(action, args);
+                if (action == "change_job" && args.at("mode") == "deep" && args.at("op") != "remove")
+                    detail += "\n深度检查用量较高。";
+                send_text(chat_id, control::server_label(server) + "\n" + detail +
+                          "\n请在 5 分钟内回复 6 位动态码。", {{"inline_keyboard",
+                          json::array({json::array({button("取消", "/cancel")})})}});
+                return;
+            }
             if (action == "remove") {
                 send_text(chat_id, control::server_label(server) +
                     "\n移除后，旧接入包立即失效，未领取的任务会取消。保留机器上的程序和历史记录。"
@@ -2730,7 +3056,7 @@ class GatewayApp {
                 return;
             }
             const auto description = action == "run_now" && args.value("mode", "") == "deep" ?
-                "深度检查会将本次采集的全部日志脱敏后逐块发送给模型，用量较高。" :
+                args.value("name", "全部已启用日志") + "\n深度检查会将本次采集的全部日志脱敏后逐块发送给模型，用量较高。" :
                 action == "schedule" ? "修改周期为 " + args.value("interval", "") :
                 action == "addlog" ? "添加日志文件 " + args.value("path", "") +
                     "\n从下次检查起按现有设置分析，启用 AI 时可能发送日志片段。" :
@@ -2763,6 +3089,108 @@ class GatewayApp {
                  chat_id, true);
     }
 
+    bool management_callback(const control::GatewayServer &server, std::int64_t chat_id,
+                             const std::string &action, json args) {
+        if (action == "rules" && args.empty())
+            args = {{"node_key_id", control::key_id(server.node_public_key)}, {"page", 1u}};
+        if (action == "jobs" || action == "rules") {
+            dispatch(server, action, args, chat_id, false);
+            return true;
+        }
+        if (action == "run_source" || action == "change_job" || action == "change_rules") {
+            const bool run = action == "run_source";
+            dispatch(server, run ? "run_now" : action, args, chat_id, !run || args.at("mode") == "deep");
+            return true;
+        }
+        const auto admin = std::to_string(chat_id);
+        auto make = [&](const std::string &label, const std::string &next, const json &data) {
+            return button(label, store_.new_handle({{"action", next}, {"args", data}, {"administrator", admin},
+                {"server_id", server.server_id}, {"fingerprint", server.fingerprint}}, 300));
+        };
+        auto text = control::server_label(server) + "\n";
+        json rows = json::array();
+        if (action == "job_detail") {
+            text += args.value("name", "") + " · " + args.value("job", "") + "\n" +
+                    period_name(args.at("period")) + " · " + args.value("mode", "");
+            args["op"] = "edit";
+            rows.push_back(json::array({make("修改周期和模式", "job_period", args)}));
+            args["op"] = "remove";
+            rows.push_back(json::array({make("删除任务", "change_job", args)}));
+        } else if (action == "job_period") {
+            text += args.value("name", "") + "\n多久检查一次？按目标机器的本地时间执行。";
+            json choices = json::array();
+            for (const auto *period : {"hourly", "daily", "weekly", "monthly"}) {
+                args["period"] = period;
+                choices.push_back(make(period_name(period), "job_mode", args));
+            }
+            rows.push_back(choices);
+        } else if (action == "job_mode") {
+            text += args.value("name", "") + " · " + period_name(args.at("period")) +
+                    "\n请选择模式。fast 看摘要，balanced 加看异常片段，deep 对全部已采集日志分块分析。";
+            json choices = json::array();
+            for (const auto *mode : {"fast", "balanced", "deep"}) {
+                args["mode"] = mode;
+                choices.push_back(make(mode, "change_job", args));
+            }
+            rows.push_back(choices);
+        } else if (action == "rule_detail") {
+            text += args.value("name", "本机") + " · 规则 #" + std::to_string(args.at("index").get<unsigned>() + 1) + "\n" + args.value("yaml", "");
+            const bool enabled = args.at("enabled");
+            const auto page = args.at("page");
+            args.erase("page");
+            args.erase("enabled");
+            auto rule = YAML::Load(args.at("yaml").get<std::string>());
+            if (rule["severity"]) {
+                json levels = json::array();
+                for (const auto &level : {std::pair{"低", "low"}, {"中", "medium"}, {"高", "high"}, {"极高", "critical"}}) {
+                    if (rule["severity"].as<std::string>() == level.second)
+                        continue;
+                    auto change = args;
+                    auto copy = YAML::Clone(rule);
+                    copy["severity"] = level.second;
+                    change["yaml"] = YAML::Dump(copy);
+                    change["op"] = "edit";
+                    levels.push_back(make(std::string("改为") + level.first + "风险", "change_rules", change));
+                }
+                rows.push_back(levels);
+            }
+            args.erase("yaml");
+            args["op"] = enabled ? "disable" : "enable";
+            json edit = json::array({make(enabled ? "停用规则" : "启用规则", "change_rules", args)});
+            args["op"] = "edit";
+            edit.push_back(make("编辑规则", "rule_input", args));
+            args["op"] = "remove";
+            edit.push_back(make("删除规则", "change_rules", args));
+            rows.push_back(edit);
+            args.erase("op");
+            args.erase("index");
+            args.erase("revision");
+            args["page"] = page;
+            rows.push_back(json::array({make("返回规则列表", "rules", args)}));
+        } else if (action == "rule_kind") {
+            text += args.value("name", "全部来源") + " · 选择规则类型，下一步发送匹配表达式。";
+            json choices = json::array();
+            for (const auto &kind : {std::pair{"脱敏", "mask"}, {"异常采样", "context"}, {"高风险告警", "match"}}) {
+                auto preset = args;
+                preset["preset"] = kind.second;
+                choices.push_back(make(kind.first, "rule_input", preset));
+            }
+            rows.push_back(choices);
+            rows.push_back(json::array({make("自定义 YAML", "rule_input", args)}));
+        } else if (action == "rule_input") {
+            store_.set_pending_payload(admin, {{"action", action}, {"args", args}, {"server_id", server.server_id},
+                                              {"fingerprint", server.fingerprint}});
+            text += args.contains("preset") ? "请发送一条 RE2 匹配表达式，例如 (?i)payment refused。确认后才生效。" :
+                    args.at("op") == "import" ?
+                "请在 5 分钟内发送 YAML 文件或粘贴规则列表，最多 48 KiB。导入会整套替换，[] 表示清空。请勿发送完整配置或密钥。" :
+                "请在 5 分钟内发送一条完整的 YAML 规则，不加列表短横线。例如\n{source: access.log, context: 'timeout'}";
+            rows.push_back(json::array({button("取消", "/cancel")}));
+        } else
+            return false;
+        send_text(chat_id, text, {{"inline_keyboard", rows}});
+        return true;
+    }
+
     void handle_message(const json &message) {
         const auto from = message.value("from", json::object());
         const auto chat = message.value("chat", json::object());
@@ -2771,6 +3199,54 @@ class GatewayApp {
         if (!authorized(user_id, chat_id, chat))
             return;
         const auto text = message.value("text", "");
+        if (message.contains("document") || (!text.empty() && text.front() != '/')) {
+            const auto admin = std::to_string(user_id);
+            const auto pending = store_.take_pending_payload(admin);
+            if (pending && pending->value("action", "") == "rule_input") {
+                control::GatewayServer target;
+                if (!store_.find_server(pending->at("server_id"), target) ||
+                    pending->at("fingerprint") != target.fingerprint) {
+                    store_.clear_pending(admin);
+                    send_text(chat_id, "机器身份有变，未修改。请重新选择机器。");
+                    return;
+                }
+                auto args = pending->at("args");
+                try {
+                    auto yaml = message.contains("document") ?
+                        telegram_.download_rules(message.at("document")) : text;
+                    if (args.contains("preset")) {
+                        const auto kind = args.at("preset").get<std::string>();
+                        YAML::Node entry;
+                        entry[kind] = yaml;
+                        if (kind == "match") {
+                            entry["title"] = "自定义日志告警";
+                            entry["severity"] = "high";
+                        }
+                        args.erase("preset");
+                        yaml = YAML::Dump(entry);
+                    }
+                    const bool single = args.at("op") != "import";
+                    validate_rule_text(yaml, single);
+                    if (args.contains("name")) {
+                        auto rule = YAML::Load(yaml);
+                        rule["source"] = args.at("name").get<std::string>();
+                        yaml = YAML::Dump(rule);
+                    }
+                    args["yaml"] = yaml;
+                    if (args.dump().size() > 64 * 1024 || (single && yaml.size() > 3000))
+                        throw std::runtime_error("large rule");
+                } catch (...) {
+                    send_text(chat_id, "规则格式、大小或表达式有误，未修改。请重新发送，或用 /cancel 退出。");
+                    return;
+                }
+                dispatch(target, "change_rules", args, chat_id, true);
+                return;
+            }
+            if (message.contains("document")) {
+                send_text(chat_id, "请先打开 /rules，选择机器并点「导入替换」。");
+                return;
+            }
+        }
         if (text.rfind("/var/", 0) == 0) {
             const auto pending = store_.take_pending_payload(std::to_string(user_id));
             control::GatewayServer target;
@@ -2815,7 +3291,7 @@ class GatewayApp {
                         control::GatewayServer target;
                         if (!store_.find_server(command.server_id, target))
                             throw std::runtime_error("server disabled");
-                        if ((uninstall || action == "addlog" || control::is_log_edit(action)) &&
+                        if (command.args.contains("node_key_id") &&
                             command.args.at("node_key_id") != control::key_id(target.node_public_key))
                             throw std::runtime_error("node changed");
                         const auto approved = approve(command, code);
@@ -2883,6 +3359,16 @@ class GatewayApp {
                       {{"inline_keyboard", json::array({json::array({
                           enabled ? button("禁止复制", "/copy off") : button("允许复制", "/copy on"),
                           button("主菜单", "/help")})})}});
+        } else if (verb == "/jobs" || verb == "/rules") {
+            const auto servers = store_.list_servers();
+            const auto target = text.size() > verb.size() ? text.substr(verb.size() + 1) : "";
+            const auto *server = target.empty() ? nullptr : control::resolve_server(servers, target);
+            if (!server)
+                show_servers(chat_id);
+            else if (verb == "/jobs")
+                dispatch(*server, "sources", json::object(), chat_id, false);
+            else
+                dispatch(*server, "rules", {{"page", 1u}, {"node_key_id", control::key_id(server->node_public_key)}}, chat_id, false);
         } else if (verb == "/server" || verb == "/status" || verb == "/run" || verb == "/result" ||
                    verb == "/schedule" || verb == "/sources" || verb == "/addlog") {
             auto target = text.size() > verb.size() ? text.substr(verb.size() + 1) : "";
@@ -2965,6 +3451,8 @@ class GatewayApp {
                         output += " " + cmd.at("server_id").get<std::string>();
                 } else output += "\n等待确认 · " + (pending->contains("commands") ? "检查全部机器" :
                     pending->value("server_id", "") + " · " + action_name(pending->value("action", "")));
+                if (pending->value("action", "") == "change_job" || pending->value("action", "") == "change_rules")
+                    output += "\n" + change_description(pending->at("action"), pending->at("args"));
                 if (pending->value("action", "") == "addlog" || control::is_log_edit(pending->value("action", "")))
                     output += "\n" + pending->at("args").at("path").get<std::string>();
                 output += "\n放弃请发送 /cancel";
@@ -3057,6 +3545,8 @@ class GatewayApp {
             send_text(chat_id, "机器已撤销或身份有变，请重新打开 /servers。");
             return;
         }
+        if (management_callback(server, chat_id, action, payload->value("args", json::object())))
+            return;
         if (action == "update") {
             request_update(chat_id, server_id);
             return;

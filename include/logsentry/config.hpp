@@ -61,6 +61,7 @@ struct LogRule {
     bool applies(const std::string &name) const;
 };
 const std::vector<LogRule> &default_rules();
+std::size_t validate_rule_text(const std::string &text, bool single);
 std::string export_rules(const std::filesystem::path &);
 void import_rules(const std::filesystem::path &, const std::filesystem::path &);
 struct Config {

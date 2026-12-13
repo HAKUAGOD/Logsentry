@@ -18,7 +18,7 @@ EOF
 case "$command" in
   help|-h|--help)
     cat <<'EOF'
-LogSentry 管理工具 2.3.0
+LogSentry 管理工具 2.4.0
 用法：logsentryctl <命令> [参数]
 命令：setup、start、add-log、run-now、schedule、status、validate、doctor、evidence、notify-test、uninstall、help、version
 首次配置：logsentryctl setup ai 或 logsentryctl setup telegram
@@ -148,11 +148,13 @@ EOF
           test -f "$f" && sed -n 's/^Description=//p' "$f"
         done
         exit 0 ;;
-      add|remove)
+      add|edit|remove)
         case "${2:-}" in ''|*[!a-zA-Z0-9_-]*) echo '任务名只能包含字母、数字、下划线和短横线' >&2; exit 2 ;; esac
         test "${#2}" -le 64 || exit 2
         unit=logsentry-job-$2
         base=/etc/systemd/system/$unit
+        exec 9</etc/systemd/system/logsentry.timer.d
+        flock -w 10 9
         if test "$1" = remove; then
           test "$#" = 2 && test -f "$base.timer" || exit 2
           systemctl disable --now "$unit.timer"
@@ -170,18 +172,39 @@ EOF
           source=" --source $5"
         fi
         for f in "$base.service" "$base.timer"; do
-          if test -e "$f" || test -L "$f"; then echo '任务已存在，请先移除或换名' >&2; exit 1; fi
+          test ! -L "$f" || exit 1
+          if test "$1" = add; then
+            test ! -e "$f" || { echo '任务已存在' >&2; exit 1; }
+          else
+            test -f "$f" || { echo '任务不存在' >&2; exit 1; }
+          fi
         done
-        (
-          set -C
-          sed -e "s|^Description=.*|Description=$2 $3 $4$source|" \
-              -e "s|^ExecStart=.*|ExecStart=/usr/bin/logsentry run $config --incremental --job $2 --mode $4$source|" \
-              /etc/systemd/system/logsentry.service >"$base.service"
-          printf '[Timer]\nOnCalendar=%s\nPersistent=true\n[Install]\nWantedBy=timers.target\n' "$3" >"$base.timer"
-        )
-        systemctl daemon-reload
-        systemctl enable --now "$unit.timer"
-        exit 0 ;;
+        tmp=$(mktemp -d /etc/systemd/system/.logsentry-job.XXXXXX)
+        trap 'rm -f "$tmp/service" "$tmp/timer" "$tmp/old-service" "$tmp/old-timer"; rmdir "$tmp"' EXIT
+        sed -e "s|^Description=.*|Description=$2 $3 $4$source|" \
+            -e "s|^ExecStart=.*|ExecStart=/usr/bin/logsentry run $config --incremental --job $2 --mode $4$source|" \
+            /etc/systemd/system/logsentry.service >"$tmp/service"
+        printf '[Timer]\nOnCalendar=%s\nPersistent=true\n[Install]\nWantedBy=timers.target\n' "$3" >"$tmp/timer"
+        chmod 644 "$tmp/service" "$tmp/timer"
+        if test "$1" = edit; then
+          cp -p "$base.service" "$tmp/old-service"
+          cp -p "$base.timer" "$tmp/old-timer"
+        fi
+        if mv "$tmp/service" "$base.service" && mv "$tmp/timer" "$base.timer" &&
+           systemctl daemon-reload && systemctl enable "$unit.timer" && systemctl restart "$unit.timer"; then
+          exit 0
+        fi
+        if test "$1" = edit; then
+          mv "$tmp/old-service" "$base.service"
+          mv "$tmp/old-timer" "$base.timer"
+          systemctl daemon-reload
+          systemctl restart "$unit.timer"
+        else
+          systemctl disable --now "$unit.timer" || true
+          rm -f "$base.timer" "$base.service"
+          systemctl daemon-reload
+        fi
+        exit 1 ;;
     esac
     if test "${1:-}" = --show || test "$#" -eq 0; then
       if test -L /etc/systemd/system/logsentry.timer.d || test -L /etc/systemd/system/logsentry.timer.d/schedule.conf; then

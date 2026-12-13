@@ -430,6 +430,34 @@ int main() {
                     return true;
                 }
             };
+            auto job = logsentry::control::make_command("node-1", "change_job",
+                {{"node_key_id", std::string(16, 'a')}, {"revision", std::string(64, 'a')},
+                 {"op", "add"}, {"job", "web1"}, {"period", "hourly"}, {"mode", "fast"},
+                 {"name", "access.log"}, {"path", "/var/log/access.log"}}, "123", "none");
+            CHECK(rejected_command(job));
+            job.approval_level = "totp";
+            CHECK(!rejected_command(job));
+            for (const auto &key : {"name", "job", "period", "mode", "revision", "node_key_id"}) {
+                auto bad = job;
+                bad.args[key] = "../bad";
+                CHECK(rejected_command(bad));
+            }
+            auto rules = logsentry::control::make_command("node-1", "change_rules",
+                {{"node_key_id", std::string(16, 'a')}, {"revision", std::string(64, 'a')},
+                 {"op", "import"}, {"yaml", "[]"}}, "123", "none");
+            CHECK(rejected_command(rules));
+            rules.approval_level = "totp";
+            CHECK(!rejected_command(rules));
+            for (const auto &value : {"control: {}", "[]\n---\n[]", "- {mask: '['}", "not a list", "- {path: /tmp/x}"}) {
+                rules.args["yaml"] = value;
+                CHECK(rejected_command(rules));
+            }
+            rules.args.erase("yaml");
+            rules.args["op"] = "remove";
+            rules.args["index"] = 0u;
+            CHECK(!rejected_command(rules));
+            rules.args["index"] = 128u;
+            CHECK(rejected_command(rules));
             auto remove = logsentry::control::make_command(
                 "node-1", "remove", {{"fingerprint", std::string(64, 'a')}}, "123", "totp");
             CHECK(!rejected_command(remove));
