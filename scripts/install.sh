@@ -77,7 +77,7 @@ for control_binary in logsentry-control logsentry-gatewayd logsentry-approvald \
   install -o root -g root -m 0755 "$build_path/$control_binary" "/usr/bin/$control_binary"
 done
 install -o root -g root -m 0755 "$root/scripts/logsentryctl" /usr/bin/logsentryctl
-test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry 2.2.0" || {
+test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry 2.3.0" || {
   echo 'installed binary version mismatch; rebuild from the current source tree' >&2
   exit 1
 }

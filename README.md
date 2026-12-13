@@ -81,6 +81,7 @@ sudo logsentryctl setup join /root/logsentry-web01.tar
 | `/servers` 或 `/server web01` | 列出机器和 IP，或直接打开指定机器的操作面板 |
 | `/versions` | 看每台机器最近上报的版本、提交号和时间，点按钮选择更新目标 |
 | `/update web01` | 确认更新一台机器，需动态码 |
+| `/update_gateway` | 只更新网关，需动态码 |
 | `/update_all` | 一次确认更新所有符合条件的机器，需动态码 |
 | `/unlinked` | 只看还没有联系过网关的机器，方便找出填错的编号 |
 | `/status web01` | 查看检查周期、定时检查和 AI 的开关状态 |
@@ -153,6 +154,58 @@ sudo logsentryctl validate
 
 旧版没有 `logs` 命令时，用 `sudo journalctl -u logsentry-control-broker -u logsentry-control-agent -u logsentry -n 100 --no-pager`。如果只有通用错误，运行 `sudo logsentryctl run-now` 在本机重新审计一次，查看终端输出。启用 AI 后，重跑可能产生费用。
 
+## 选检查方式
+
+| 模式 | 启用 AI 后会分析什么 | 用量 |
+| --- | --- | --- |
+| `fast` | 合并相似日志，分析本地筛出的摘要 | 低 |
+| `balanced`（默认） | 先看摘要，再看不同类型的样本和异常前后的片段 | 中 |
+| `deep` | 本次读到的每条日志都先脱敏，再按顺序分块分析 | 高 |
+
+只检查一份日志，例如 `sudo logsentryctl run-now deep access.log`。最后一个参数是配置里的来源名，默认是文件名。用 `journal` 指定系统日志，省略来源就检查全部已启用的日志。省略模式会读取配置中的 `analysis_mode`，旧配置默认用 `balanced`。Telegram 私聊可发 `/run web01 fast` 或 `/run web01 deep`，指定 deep 需动态码。
+
+未启用 AI 时只运行本地规则。deep 仍受日志保留时间、每次读取行数、字节数和运行时限约束。大日志请检查报告中的数据缺口和截断提示，再按需调整 `runtime`。中途请求失败会保留已完成的分块，定时任务下次重试时从未完成的块继续。
+
+报告在 `/var/log/logsentry/reports/日期/风险等级/`。日期按 UTC 计算，风险从高到低为 `critical`、`high`、`medium`、`low`、`none`。直接打开 Markdown 文件阅读。旧报告留在原处。
+
+### 一份日志设多个检查时间
+
+下面三个任务分别记住上次读到的位置。每小时检查不会消耗每天、每月任务的进度。按服务器本地时间整点、午夜和每月一日午夜执行，同一时间到期时依次检查。
+
+```bash
+sudo logsentryctl schedule add hourly-web hourly fast access.log
+sudo logsentryctl schedule add daily-web daily balanced access.log
+sudo logsentryctl schedule add monthly-web monthly deep access.log
+sudo logsentryctl schedule list
+```
+
+也支持 `weekly`。删任务用 `sudo logsentryctl schedule remove hourly-web`，不删除原日志和报告。新增任务独立于安装时的默认检查，`/schedule` 只改默认检查。若已用新任务覆盖所有来源，可用 `sudo systemctl disable --now logsentry.timer` 停掉默认检查。运行 `logsentryctl start` 会重新启用它。
+
+### 改写、停用或删除规则
+
+先导出当前规则。第一次导出会得到可编辑的内置规则。建议留一份原样备份。
+
+```bash
+sudo logsentryctl rules export > original.yaml
+cp original.yaml rules.yaml
+nano rules.yaml
+sudo logsentryctl rules import rules.yaml
+```
+
+导入会**整体替换**原规则，下次检查生效。删掉一项就是移除它，加入 `enabled: false` 可暂时停用。文件只写 `[]` 即清空全部模板、采样匹配和本地告警规则。要恢复备份，导入 `original.yaml`。配置中省略 `rules` 会恢复内置规则。外发前的隐私保护由 `redaction.level` 单独管理，只有纯本地使用时才能设为 `off`，启用 AI 必须用 `strict`。
+
+以下是可按需合并进导出文件的例子。每行是一条规则，匹配表达式使用 RE2 写法。
+
+```yaml
+- {source: access.log, mask: 'tenant=[A-Za-z0-9-]+'}
+- {source: access.log, normalize: 'order/[0-9]+', replace: 'order/<ID>'}
+- {source: access.log, priority: 'upstream timeout', score: 400}
+- {source: access.log, context: 'upstream timeout'}
+- {source: pay.service, match: '拒绝付款', min_count: 5, title: 多次拒付需复核, severity: high}
+```
+
+`mask` 隐藏匹配到的内容，`normalize` 仅改变相似日志如何合并，`priority` 按分数调整模板保留顺序，`context` 让 balanced 关注匹配位置前后，`match` 在合并后的模板上判断是否告警。`min_count` 是本次相同模板出现的次数。带 `after` 的规则按原始日志的出现顺序判断，两个表达式各用一对捕获括号关联同一个值。省略 `source` 会应用到所有来源，也可以加 `exclude: [access.log, pay.service]` 排除指定来源。
+
 ## 常用操作
 
 | 想做什么 | 命令 |
@@ -186,7 +239,7 @@ sudo logsentryctl validate
 
 ### 在 Telegram 更新
 
-在私聊发送 `/versions`，点「更新 web01」或「更新全部」。核对机器编号和目标提交，5 分钟内回复一个新的 6 位动态码。尚未确认时可发 `/cancel`。已是目标版本、从未接入或还没上报版本的机器会跳过。一次最多更新 50 台。离线机器如果在任务过期前没能领取，重新上线后再更新即可。
+在私聊发送 `/versions`，点「更新 web01」「更新网关」或「更新全部」。也可直接发送 `/update_gateway`。全部更新时，网关等本批其他机器都上报目标版本后再重启。出现失败或超时，网关会取消自身更新，保持在线。核对机器编号和目标提交，5 分钟内回复一个新的 6 位动态码。尚未确认时可发 `/cancel`。已是目标版本、从未接入或还没上报版本的机器会跳过。一次最多更新 50 台。离线机器如果在任务过期前没能领取，重新上线后再更新即可。
 
 目标版本来自 [公开仓库的 main 分支](https://github.com/HAKUAGOD/Logsentry/tree/main)，不需要 GitHub 密钥。网关和受管机器需要能访问 GitHub API，受管机器还要能访问 `codeload.github.com`。每台机器会再次核对提交号。如果确认期间公开版又有新提交，请重新发起更新。
 
@@ -196,7 +249,7 @@ sudo logsentryctl validate
 
 ### 第一次升级到支持远程更新的版本
 
-2.2.0 之前的版本无法接收更新任务。第一次请手动更新网关和各受管机器，之后就可以使用上面的按钮。网关如果只负责管理、自己没有以受管机器身份接入，仍需手动更新网关本身。
+2.2.0 之前的版本无法接收更新任务。第一次请手动更新网关和各受管机器，之后就可以使用上面的按钮。网关首次升级到 2.3.0 请手动安装并重启管理服务，之后即使网关没有登记为受管机器，也可以在 Telegram 直接更新。已装 2.2.0 的普通节点可以远程更新。
 
 在原项目目录更新。安装脚本会保留配置、密钥和历史报告。旧版本用户也可查看[升级说明](UPGRADE.md)。
 

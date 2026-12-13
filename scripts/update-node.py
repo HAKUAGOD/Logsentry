@@ -100,7 +100,8 @@ def install(work):
     binary = work / "out/logsentry"
     subprocess.run([binary, "validate-config", "/etc/logsentry/config.yaml"], check=True)
     for _ in range(60):
-        if not active("logsentry.service") and not active("logsentry-notify.service"):
+        if not any(active(unit) for unit in ("logsentry.service", "logsentry-notify.service",
+                                             "logsentry-job-*.service", "logsentry-audit-*.service")):
             break
         time.sleep(5)
     else:

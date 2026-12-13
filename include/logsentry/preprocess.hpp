@@ -1,5 +1,6 @@
 #pragma once
 #include "logsentry/domain.hpp"
+#include "logsentry/config.hpp"
 #include <array>
 #include <queue>
 #include <unordered_map>
@@ -13,7 +14,7 @@ struct Normalized {
     bool prompt_injection{false};
 };
 Normalized normalize(const Event &, const std::string &level = "basic",
-                     const std::string &hmac_key = "");
+                     const std::string &hmac_key = "", const std::vector<LogRule> &rules = default_rules());
 std::string redact_basic(std::string);
 std::string redact_strict(std::string, const std::string &);
 struct AggregateLite {
@@ -29,6 +30,7 @@ struct AggregateLite {
     // spools; sample_evidence is authoritative for evidence lookup.
     std::array<EvidenceSample, 3> sample_evidence{};
     std::size_t sample_count{0};
+    int rule_priority{0};
     bool prompt_injection{false}, is_new{false}, spike{false};
     double baseline_median{0}, baseline_mad{0};
 };
@@ -36,10 +38,10 @@ int security_priority(const AggregateLite &);
 class BoundedAggregator {
   public:
     explicit BoundedAggregator(std::size_t n = 4096, std::string level = "basic",
-                               std::string key = "")
-        : max_templates_(n), level_(std::move(level)), hmac_key_(std::move(key)) {}
+                               std::string key = "", const std::vector<LogRule> &rules = default_rules())
+        : max_templates_(n), level_(std::move(level)), hmac_key_(std::move(key)), rules_(rules) {}
     // Returns the normalized aggregate ID used for evidence references.
-    std::string consume(const Event &);
+    std::string consume(const Event &, std::string *redacted = nullptr);
     std::vector<AggregateLite> finish() const &;
     std::vector<AggregateLite> finish() &&;
     std::uint64_t overflow_events() const {
@@ -65,6 +67,7 @@ class BoundedAggregator {
     void index_candidate(const AggregateLite &);
     std::size_t max_templates_;
     std::string level_, hmac_key_;
+    std::vector<LogRule> rules_;
     std::uint64_t overflow_events_{0};
     std::unordered_map<std::string, AggregateLite> values_;
     std::priority_queue<VictimCandidate, std::vector<VictimCandidate>, VictimCompare>

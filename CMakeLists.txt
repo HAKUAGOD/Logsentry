@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(logsentry VERSION 2.2.0 LANGUAGES CXX)
+project(logsentry VERSION 2.3.0 LANGUAGES CXX)
 set(LOGSENTRY_BUILD_ID "local" CACHE STRING "Source commit")
 find_package(yaml-cpp REQUIRED)
 find_package(PkgConfig REQUIRED)

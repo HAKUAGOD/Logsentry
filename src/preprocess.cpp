@@ -106,9 +106,7 @@ std::string replace_secret_patterns(std::string value) {
     RE2::GlobalReplace(&value, connection_password, "\\1[REDACTED_SECRET]\\2");
     return value;
 }
-int message_priority(std::string value, bool prompt_injection, const std::string &severity) {
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+int message_priority(bool prompt_injection, const std::string &severity) {
     int score = prompt_injection ? 1000 : 0;
     if (severity == "critical")
         score += 500;
@@ -116,36 +114,6 @@ int message_priority(std::string value, bool prompt_injection, const std::string
         score += 300;
     else if (severity == "medium" || severity == "warning")
         score += 150;
-    static const std::pair<const char *, int> signals[] = {{"accepted publickey for root", 900},
-                                                               {"accepted password for root", 900},
-                                                               {"path_traversal", 850},
-                                                               {"sensitive_config_read", 850},
-                                                               {"admin_session_issued", 850},
-                                                               {"export_api_keys", 850},
-                                                               {"create_super_admin", 900},
-                                                               {"disable_audit_logging", 900},
-                                                               {"terminal_open", 750},
-                                                               {"create_user", 800},
-                                                               {"open_port", 750},
-                                                               {"authenticated=no", 850},
-                                                               {"protected_mode=no", 850},
-                                                               {"auth=none", 850},
-                                                               {"privileged=true", 900},
-                                                               {"bind_mount=/:/host", 900},
-                                                               {"/.env", 700},
-                                                               {"/.git/config", 700},
-                                                               {"phpinfo", 650},
-                                                               {"actuator/env", 700},
-                                                               {"debug/config", 700},
-                                                               {"config.yaml.bak", 700},
-                                                               {"failed password", 450},
-                                                               {"invalid user", 400},
-                                                               {"invalid_password", 400},
-                                                               {"result=\"success\"", 200},
-                                                               {"\"result\":\"success\"", 200}};
-    for (const auto &signal : signals)
-        if (value.find(signal.first) != std::string::npos)
-            score += signal.second;
     return score;
 }
 } // namespace
@@ -176,41 +144,49 @@ std::string redact_strict(std::string v, const std::string &key) {
     result = alias_matches(result, hostname, "HOST", key);
     return result;
 }
-Normalized normalize(const Event &e, const std::string &level, const std::string &key) {
+Normalized normalize(const Event &e, const std::string &level, const std::string &key,
+                     const std::vector<LogRule> &rules) {
     Normalized n;
     n.redacted_message = level == "off"
                              ? clean_utf8(e.message)
                              : (level == "strict" ? redact_strict(e.message, key)
                                                     : redact_basic(e.message));
+    for (const auto &r : rules)
+        if (r.kind == "mask" && r.applies(e.source)) {
+            RE2::GlobalReplace(&n.redacted_message, *r.pattern, "[MASK]");
+            if (n.redacted_message.size() > 1024 * 1024)
+                throw std::runtime_error("mask rule output too large");
+        }
     n.message = n.redacted_message;
-    static const RE2 injection(
-        R"((?i)(ignore\s+(all\s+)?previous|</?logs>|\bsystem\s*:|developer\s+message))");
-    n.prompt_injection = RE2::PartialMatch(n.message, injection);
-    static const RE2 ip(R"(\b(?:\d{1,3}\.){3}\d{1,3}\b)"),
-        uuid(R"(\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b)"), hash(R"(\b[0-9a-fA-F]{32,64}\b)"),
-        timestamp(R"(\b\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\b)"), number(R"(\b\d{2,}\b)");
+    static const RE2 ip(R"(\b(?:\d{1,3}\.){3}\d{1,3}\b)");
     re2::StringPiece remaining(n.message);
     re2::StringPiece match;
     while (ip.Match(remaining, 0, remaining.size(), RE2::UNANCHORED, &match, 1)) {
         n.ips.emplace_back(match.data(), match.size());
         remaining.remove_prefix(match.data() - remaining.data() + match.size());
     }
-    RE2::GlobalReplace(&n.message, uuid, "<ID>");
-    RE2::GlobalReplace(&n.message, hash, "<ID>");
-    RE2::GlobalReplace(&n.message, timestamp, "<TS>");
-    if (level != "strict")
-        RE2::GlobalReplace(&n.message, ip, "<IP>");
-    RE2::GlobalReplace(&n.message, number, "<NUM>");
+    for (const auto &r : rules) {
+        if (!r.applies(e.source))
+            continue;
+        if (r.kind == "normalize") {
+            RE2::GlobalReplace(&n.message, *r.pattern, r.replacement);
+            if (n.message.size() > 1024 * 1024)
+                throw std::runtime_error("normalization rule output too large");
+        } else if (r.id == "PROMPT_INJECTION" && RE2::PartialMatch(n.message, *r.pattern))
+            n.prompt_injection = true;
+    }
     if (n.prompt_injection)
         n.message = "[PROMPT_INJECTION] " + n.message;
     return n;
 }
 int security_priority(const AggregateLite &a) {
-    return message_priority(a.normalized_message, a.prompt_injection, a.severity) +
+    return a.rule_priority + message_priority(a.prompt_injection, a.severity) +
            (a.spike ? 100 : 0);
 }
-std::string BoundedAggregator::consume(const Event &e) {
-    auto n = normalize(e, level_, hmac_key_);
+std::string BoundedAggregator::consume(const Event &e, std::string *redacted) {
+    auto n = normalize(e, level_, hmac_key_, rules_);
+    if (redacted)
+        *redacted = n.redacted_message;
     n.message = cap_aggregate_text(std::move(n.message));
     auto id = id12(e.source + '\x1f' + n.message);
     auto it = values_.find(id);
@@ -219,6 +195,10 @@ std::string BoundedAggregator::consume(const Event &e) {
         a.template_id = id;
         a.source = e.source;
         a.normalized_message = n.message;
+        for (const auto &rule : rules_)
+            if (rule.kind == "priority" && rule.applies(e.source) &&
+                RE2::PartialMatch(a.normalized_message, *rule.pattern))
+                a.rule_priority += rule.score;
         a.severity = e.severity;
         a.first_seen = a.last_seen = e.timestamp;
         if (e.cursor)

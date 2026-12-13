@@ -16,6 +16,7 @@
 #include <iomanip>
 #include <iostream>
 #include <set>
+#include <random>
 #include <sstream>
 
 namespace logsentry {
@@ -144,7 +145,142 @@ std::string safe_failure_reason(const std::exception &error) {
         return "外部模型端点不可用";
     return "外部模型不可用，已保留本地发现并等待重试";
 }
-json analyze(const Config &c, const json &summary, const DataQuality &q,
+// Keep one model request in memory. Deep input becomes durable before the collector advances.
+class AnalysisInput {
+    const Config &config;
+    bool dry, deep;
+    std::filesystem::path staging;
+    json rows = json::array(), previous;
+    std::set<std::string> sampled;
+    std::size_t budget, bytes = 0, chunks = 0, records = 0;
+    bool following = false;
+
+    void flush() {
+        if (rows.empty())
+            return;
+        if (!dry)
+            atomic_write_json(staging / (std::to_string(chunks) + ".json"),
+                              {{"schema_version", 1}, {"aggregates", std::move(rows)}});
+        ++chunks;
+        rows = json::array();
+        bytes = 0;
+    }
+    void add(const json &row) {
+        const auto size = row.dump().size() + 36;
+        if (rows.size() >= 256 || bytes + size > budget) {
+            if (!deep)
+                return;
+            flush();
+        }
+        rows.push_back(row);
+        bytes += size;
+    }
+
+  public:
+    AnalysisInput(const Config &c, bool preview)
+        : config(c), dry(preview), deep(c.analysis_mode == "deep"),
+          staging(c.spool_dir / (".chunks-" + std::to_string(std::random_device{}()))),
+          budget(std::min<std::size_t>(64000, c.llm.max_input_tokens * 2)) {}
+    ~AnalysisInput() {
+        std::error_code ignored;
+        if (chunks && !dry && !staging.empty())
+            std::filesystem::remove_all(staging, ignored);
+    }
+    bool active() const {
+        return config.analysis_mode != "fast" && (dry || config.llm.enabled);
+    }
+    void consume(const Event &e, const std::string &id, const std::string &text) {
+        ++records;
+        if (deep) {
+            // JSON escaping can expand one character to six bytes.
+            const auto width = std::max<std::size_t>(4, budget / 7);
+            std::size_t start = 0;
+            do {
+                auto end = std::min(start + width, text.size());
+                while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
+                    --end;
+                add({{"template_id", id}, {"record", records}, {"offset", start},
+                     {"samples", {text.substr(start, end - start)}}});
+                start = end;
+            } while (start < text.size());
+            return;
+        }
+        if (rows.size() >= 128 || bytes >= budget)
+            return;
+        bool anomaly = e.severity == "error" || e.severity == "critical";
+        for (const auto &rule : config.rules)
+            if ((rule.kind == "match" || rule.kind == "context") && rule.applies(e.source) &&
+                RE2::PartialMatch(text, *rule.pattern))
+                anomaly = true;
+        auto end = std::min<std::size_t>(text.size(), 1024);
+        while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
+            --end;
+        json row = {{"template_id", id}, {"record", records}, {"samples", {text.substr(0, end)}}};
+        const bool adjacent = !previous.is_null() && previous["source"] == e.source;
+        if (anomaly && adjacent && (rows.empty() || rows.back()["record"] != records - 1)) {
+            previous.erase("source");
+            add(previous);
+        }
+        if (anomaly || (following && adjacent) ||
+            (bytes < budget / 2 && sampled.size() < 64 && sampled.insert(id).second))
+            add(row);
+        following = anomaly;
+        previous = std::move(row);
+        previous["source"] = e.source;
+    }
+    void finish(json &summary) {
+        if (!active())
+            return;
+        if (deep) {
+            flush();
+            summary["chunks"] = chunks;
+            summary["deep_records"] = records;
+            if (chunks)
+                summary["local_only"] = false;
+        } else if (!rows.empty())
+            summary["snippets"] = std::move(rows);
+    }
+    void commit(const std::filesystem::path &run) {
+        if (chunks) {
+            std::filesystem::rename(staging, run / "chunks");
+            staging.clear();
+        }
+    }
+};
+
+int severity_rank(const std::string &s) {
+    return s == "critical" ? 4 : s == "high" ? 3 : s == "medium" ? 2 : s == "low" ? 1 : 0;
+}
+void merge_report(json &out, const json &next) {
+    if (out.is_null()) {
+        out = next;
+        return;
+    }
+    if (severity_rank(next.at("risk_level")) > severity_rank(out.at("risk_level"))) {
+        out["risk_level"] = next.at("risk_level");
+        out["needs_attention"] = next.at("needs_attention");
+        out["summary"] = next.at("summary");
+    }
+    for (auto key : {"findings", "unresolved", "normal_observations"}) {
+        auto &values = out[key];
+        for (const auto &item : next.at(key)) {
+            if (std::find(values.begin(), values.end(), item) != values.end())
+                continue;
+            if (values.size() < 256)
+                values.push_back(item);
+            else if (std::string(key) == "findings") {
+                out["findings_truncated"] = true;
+                auto less = [](const json &a, const json &b) {
+                    return severity_rank(a.at("severity")) < severity_rank(b.at("severity"));
+                };
+                auto lowest = std::min_element(values.begin(), values.end(), less);
+                if (less(*lowest, item))
+                    *lowest = item;
+            }
+        }
+    }
+}
+json analyze(const Config &c, const std::string &id, const json &summary, const DataQuality &q,
              const std::vector<Finding> &f,
              std::optional<std::chrono::steady_clock::time_point> deadline) {
     // Old pending spools may contain raw fields collected before strict redaction.
@@ -159,7 +295,27 @@ json analyze(const Config &c, const json &summary, const DataQuality &q,
                                       : "本地规则发现异常，请复核证据。未进行模型分析。";
         return report;
     }
-    auto r = audit_with_llm(c.llm, PromptRegistry(c.prompt_dir), summary, q, f, deadline);
+    PromptRegistry prompts(c.prompt_dir);
+    json r;
+    const auto chunks = summary.value("chunks", 0U);
+    if (!chunks) {
+        r = audit_with_llm(c.llm, prompts, summary, q, f, deadline);
+        if (summary.contains("snippets"))
+            merge_report(r, audit_with_llm(c.llm, prompts, {{"aggregates", summary.at("snippets")}},
+                                           q, {}, deadline));
+    }
+    for (unsigned i = 0; i < chunks; ++i) {
+        const auto file = c.spool_dir / id / "chunks" / (std::to_string(i) + ".json");
+        auto part = read_versioned_json(file, json::object());
+        if (!part.contains("report")) {
+            if (!part.contains("aggregates"))
+                throw StateError("missing deep input");
+            auto result = audit_with_llm(c.llm, prompts, part, q, i ? std::vector<Finding>{} : f, deadline);
+            part = {{"schema_version", 1}, {"report", std::move(result)}};
+            atomic_write_json(file, part);
+        }
+        merge_report(r, part.at("report"));
+    }
     r["schema_version"] = 1;
     r["mode"] = "ai";
     r["status"] = "complete";
@@ -174,11 +330,14 @@ json analyze_and_commit(const Config &c, StateStore &state, const std::string &i
     const auto revision = state.next_analysis_revision(id);
     json report;
     try {
-        report = analyze(c, summary, q, f, deadline);
+        report = analyze(c, id, summary, q, f, deadline);
     } catch (const std::exception &e) {
         report = degraded_report(f, q, safe_failure_reason(e));
     }
     report["schema_version"] = 1;
+    report["analysis_mode"] = summary.value("analysis_mode", "fast");
+    report["job"] = summary.value("job", "default");
+    report["chunks"] = summary.value("chunks", 0U);
     report["instance"] = c.instance;
     report["llm"] = {{"model", c.llm.model}};
     report["run_id"] = id;
@@ -191,7 +350,8 @@ json analyze_and_commit(const Config &c, StateStore &state, const std::string &i
     else
         state.mark_analysis_retryable(id, report);
     try {
-        enqueue_notifications(c, report, id, revision, versioned_report_filename(id, revision));
+        enqueue_notifications(c, report, id, revision,
+            (report_folder(id, report.at("risk_level")) / versioned_report_filename(id, revision)).generic_string());
     } catch (const std::exception &) {
         std::cerr << "notification queue unavailable\n";
     }
@@ -203,15 +363,20 @@ json run_pipeline(const Config &c, bool dry_run, bool force_full, bool increment
     FileLock lock(c.lock_file, incremental ? c.deadline_seconds : 0);
     Deadline deadline(c.deadline_seconds);
     deadline.check("startup");
-    StateStore state(c.state_dir, c.spool_dir);
+    StateStore state(c.state_dir, c.spool_dir, c.job);
     auto collector = state.load_collector();
     const auto current_day = day();
     if (collector["pending_run_id"].is_string()) {
         auto id = collector["pending_run_id"].get<std::string>();
         // A failed model call must not starve the next day's collection.
-        if ((!force_full && id.substr(0, 10) == current_day) || state.next_analysis_revision(id) == 1) {
+        if ((!force_full && (id.substr(0, 10) == current_day || c.analysis_mode == "deep")) ||
+            state.next_analysis_revision(id) == 1) {
             auto summary = state.read_spool_summary(id);
-            return dry_run ? summary : analyze_and_commit(c, state, id, summary, deadline.end());
+            if (dry_run)
+                return summary;
+            auto retry = analyze_and_commit(c, state, id, summary, deadline.end());
+            if (!incremental || id.substr(0, 10) == current_day || retry.value("status", "") != "complete")
+                return retry;
         }
     }
     if (!force_full && !incremental) {
@@ -221,13 +386,25 @@ json run_pipeline(const Config &c, bool dry_run, bool force_full, bool increment
             completed[current_day].value("status", std::string()) == "complete")
             return completed[current_day];
     }
-    BoundedAggregator aggregator(4096, c.redaction_level, redaction_key(c));
+    auto id = force_full || incremental ? minute_run_id() : current_day;
+    // The collector lock serializes writers, but two runs may share a second.
+    if (std::filesystem::exists(c.spool_dir / id)) {
+        const auto prefix = minute_run_id();
+        for (unsigned suffix = 1; std::filesystem::exists(c.spool_dir / id); ++suffix)
+            id = prefix + "-" + std::to_string(suffix);
+    }
+    const auto baseline = c.state_dir / (c.job.empty() ? "baseline.json" : "baseline-" + c.job + ".json");
+    BoundedAggregator aggregator(4096, c.redaction_level, redaction_key(c), c.rules);
+    AnalysisInput input(c, dry_run);
     SequenceDetector sequences;
     DataQuality quality;
     json positions = force_full ? json::object() : collector.value("sources", json::object());
     auto sink = [&](Event &&event) {
-        const auto evidence_id = aggregator.consume(event);
-        sequences.consume(event, evidence_id);
+        std::string text;
+        const auto evidence_id = aggregator.consume(event, input.active() ? &text : nullptr);
+        sequences.consume(event, evidence_id, c.rules);
+        if (input.active())
+            input.consume(event, evidence_id, text);
     };
     if (c.journal_enabled) {
         JournalPosition old;
@@ -258,20 +435,13 @@ json run_pipeline(const Config &c, bool dry_run, bool force_full, bool increment
                    << " truncated=" << (status.truncated ? "true" : "false");
         throw std::runtime_error(detail.str());
     }
-    auto next_baseline = apply_baseline(all, c.state_dir / "baseline.json");
-    auto findings = detect_local(all);
+    auto next_baseline = apply_baseline(all, baseline);
+    auto findings = detect_local(all, c.rules);
     findings.insert(findings.end(), sequences.findings().begin(), sequences.findings().end());
     if (findings.size() > 256) {
-        const auto rank = [](const std::string &severity) {
-            return severity == "critical" ? 4
-                   : severity == "high" ? 3
-                   : severity == "medium" ? 2
-                   : severity == "low"   ? 1
-                                          : 0;
-        };
         std::stable_sort(findings.begin(), findings.end(), [&](const Finding &left,
                                                                const Finding &right) {
-            return rank(left.severity) > rank(right.severity);
+            return severity_rank(left.severity) > severity_rank(right.severity);
         });
         findings.resize(256);
     }
@@ -340,19 +510,16 @@ json run_pipeline(const Config &c, bool dry_run, bool force_full, bool increment
                     {"overflow_events", aggregator.overflow_events()},
                     {"omitted_templates", omitted_templates},
                     {"omitted_events", omitted_events}};
+    summary["analysis_mode"] = c.analysis_mode;
+    summary["job"] = c.job.empty() ? "default" : c.job;
+    input.finish(summary);
     if (dry_run)
         return summary;
-    auto id = force_full || incremental ? minute_run_id() : current_day;
-    // The collector lock serializes writers, but two runs may share a second.
-    if (std::filesystem::exists(c.spool_dir / id)) {
-        const auto prefix = minute_run_id();
-        for (unsigned suffix = 1; std::filesystem::exists(c.spool_dir / id); ++suffix)
-            id = prefix + "-" + std::to_string(suffix);
-    }
     deadline.check("state spool");
     state.prepare_spool(id, summary);
+    input.commit(c.spool_dir / id);
     state.commit_collection(positions, id);
-    save_baseline(c.state_dir / "baseline.json", next_baseline);
+    save_baseline(baseline, next_baseline);
     return analyze_and_commit(c, state, id, summary, deadline.end());
 }
 } // namespace logsentry

@@ -1,4 +1,5 @@
 #include "logsentry/notify.hpp"
+#include "logsentry/report.hpp"
 #include "logsentry/credential.hpp"
 #include "logsentry/deadline.hpp"
 #include "logsentry/notification_state.hpp"
@@ -687,7 +688,15 @@ fs::path event_report_path(const Config &config, const json &event) {
     if (name.empty())
         throw StateError("notification report is missing");
     const fs::path relative(name);
-    if (relative.is_absolute() || relative.has_root_name() || relative.has_parent_path())
+    if (relative.has_parent_path()) {
+        const auto risk = relative.parent_path().filename().string();
+        const auto folder = report_folder(relative.filename().string(), risk);
+        if (relative.parent_path() != folder || relative.extension() != ".json" ||
+            fs::is_symlink(config.report_dir / folder.parent_path()) ||
+            fs::is_symlink(config.report_dir / folder))
+            throw StateError("notification report folder is invalid");
+    }
+    if (relative.is_absolute() || relative.has_root_name() || relative == "." || relative == "..")
         throw StateError("notification report path is invalid");
     return fs::path(config.report_dir) / relative;
 }

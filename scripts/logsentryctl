@@ -18,7 +18,7 @@ EOF
 case "$command" in
   help|-h|--help)
     cat <<'EOF'
-LogSentry 管理工具 2.2.0
+LogSentry 管理工具 2.3.0
 用法：logsentryctl <命令> [参数]
 命令：setup、start、add-log、run-now、schedule、status、validate、doctor、evidence、notify-test、uninstall、help、version
 首次配置：logsentryctl setup ai 或 logsentryctl setup telegram
@@ -28,6 +28,10 @@ LogSentry 管理工具 2.2.0
 接入网关：logsentryctl setup join 接入包路径
 显示动态码二维码：logsentryctl setup qr
 查看本机审计日志：logsentryctl logs [任务编号]
+立即检查：logsentryctl run-now [fast|balanced|deep] [来源名]
+定时任务：logsentryctl schedule add 名称 hourly|daily|weekly|monthly fast|balanced|deep [来源名]
+列出或删除任务：logsentryctl schedule list 或 logsentryctl schedule remove 名称
+规则：logsentryctl rules export > rules.yaml 或 logsentryctl rules import rules.yaml
 证据查询：logsentryctl evidence RUN_ID EVIDENCE_ID
 EOF
     ;;
@@ -90,8 +94,16 @@ EOF
     test "$(id -u)" -eq 0 || { echo "logsentryctl add-log must run as root: use 'sudo logsentryctl add-log ...'" >&2; exit 1; }
     exec /usr/bin/logsentry source add "$config" "$1" "${2:-100}"
     ;;
+  rules)
+    exec /usr/bin/logsentry rules "$config" "$@"
+    ;;
   run-now)
-    test "$#" -eq 0 || { echo 'run-now does not accept arguments' >&2; exit 2; }
+    case "$#" in
+      0) ;;
+      1) set -- --mode "$1" ;;
+      2) set -- --mode "$1" --source "$2" ;;
+      *) echo '用法：logsentryctl run-now [fast|balanced|deep] [来源名]' >&2; exit 2 ;;
+    esac
     command -v runuser >/dev/null 2>&1 || {
       echo 'required command not found: runuser (cannot safely run as logsentry)' >&2
       exit 1
@@ -103,12 +115,12 @@ EOF
     if test "$(id -u)" -eq 0; then
       test ! -L /run/logsentry || { echo 'runtime directory must not be a symlink: /run/logsentry' >&2; exit 1; }
       install -d -o logsentry -g logsentry -m 0750 /run/logsentry
-      if ! output=$(runuser -u logsentry -- /usr/bin/logsentry run "$config" --force-full 2>&1); then
+      if ! output=$(runuser -u logsentry -- /usr/bin/logsentry run "$config" --force-full "$@" 2>&1); then
         echo 'run-now failed while running as logsentry' >&2
         printf '%s\n' "$output"
         exit 1
       fi
-    elif ! output=$(/usr/bin/logsentry run "$config" --force-full 2>&1); then
+    elif ! output=$(/usr/bin/logsentry run "$config" --force-full "$@" 2>&1); then
       echo '失败环节：日志采集、压缩或 LLM 分析'
       printf '%s\n' "$output"
       exit 1
@@ -118,7 +130,8 @@ EOF
       echo '失败环节：确认本次运行标识'
       exit 1
     fi
-    report="/var/log/logsentry/reports/${run_id}.md"
+    report=$(printf '%s\n' "$output" | sed -n 's/^report=//p' | tail -n1)
+    printf '%s\n' "$output"
     if ! test -s "$report"; then
       echo '失败环节：生成审计报告'
       echo "未找到报告：$report"
@@ -128,6 +141,48 @@ EOF
     ;;
   schedule)
     test "$(id -u)" -eq 0 || { echo "logsentryctl schedule must run as root: use 'sudo logsentryctl schedule ...'" >&2; exit 1; }
+    case "${1:-}" in
+      list)
+        systemctl list-timers --all --no-pager logsentry.timer 'logsentry-job-*.timer'
+        for f in /etc/systemd/system/logsentry-job-*.service; do
+          test -f "$f" && sed -n 's/^Description=//p' "$f"
+        done
+        exit 0 ;;
+      add|remove)
+        case "${2:-}" in ''|*[!a-zA-Z0-9_-]*) echo '任务名只能包含字母、数字、下划线和短横线' >&2; exit 2 ;; esac
+        test "${#2}" -le 64 || exit 2
+        unit=logsentry-job-$2
+        base=/etc/systemd/system/$unit
+        if test "$1" = remove; then
+          test "$#" = 2 && test -f "$base.timer" || exit 2
+          systemctl disable --now "$unit.timer"
+          systemctl stop "$unit.service"
+          rm -f -- "$base.timer" "$base.service"
+          systemctl daemon-reload
+          exit 0
+        fi
+        test "$#" = 4 || test "$#" = 5 || { echo '用法：schedule add 名称 hourly|daily|weekly|monthly fast|balanced|deep [来源名]' >&2; exit 2; }
+        case "$3" in hourly|daily|weekly|monthly) ;; *) echo '无效周期' >&2; exit 2 ;; esac
+        case "$4" in fast|balanced|deep) ;; *) echo '无效模式' >&2; exit 2 ;; esac
+        source=''
+        if test "$#" = 5; then
+          case "$5" in ''|*[!a-zA-Z0-9_.-]*) echo '无效来源名' >&2; exit 2 ;; esac
+          source=" --source $5"
+        fi
+        for f in "$base.service" "$base.timer"; do
+          if test -e "$f" || test -L "$f"; then echo '任务已存在，请先移除或换名' >&2; exit 1; fi
+        done
+        (
+          set -C
+          sed -e "s|^Description=.*|Description=$2 $3 $4$source|" \
+              -e "s|^ExecStart=.*|ExecStart=/usr/bin/logsentry run $config --incremental --job $2 --mode $4$source|" \
+              /etc/systemd/system/logsentry.service >"$base.service"
+          printf '[Timer]\nOnCalendar=%s\nPersistent=true\n[Install]\nWantedBy=timers.target\n' "$3" >"$base.timer"
+        )
+        systemctl daemon-reload
+        systemctl enable --now "$unit.timer"
+        exit 0 ;;
+    esac
     if test "${1:-}" = --show || test "$#" -eq 0; then
       if test -L /etc/systemd/system/logsentry.timer.d || test -L /etc/systemd/system/logsentry.timer.d/schedule.conf; then
         echo 'schedule path must not be a symlink' >&2

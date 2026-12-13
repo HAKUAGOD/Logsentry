@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <memory>
+#include <re2/re2.h>
 namespace logsentry {
 struct FileSource {
     std::string name;
@@ -49,7 +51,21 @@ struct NotificationConfig {
     unsigned timeout_seconds{10};
     std::size_t max_response_bytes{65536};
 };
+struct LogRule {
+    std::string source, id, kind, replacement, title, severity, category;
+    bool enabled{true};
+    unsigned min_count{1};
+    int score{0};
+    std::vector<std::string> exclude;
+    std::shared_ptr<const RE2> pattern, after;
+    bool applies(const std::string &name) const;
+};
+const std::vector<LogRule> &default_rules();
+std::string export_rules(const std::filesystem::path &);
+void import_rules(const std::filesystem::path &, const std::filesystem::path &);
 struct Config {
+    std::vector<LogRule> rules{default_rules()};
+    std::string analysis_mode{"balanced"}, job;
     int schema_version{1};
     std::string instance{"default"};
     std::filesystem::path state_dir, spool_dir, report_dir, lock_file, prompt_dir,

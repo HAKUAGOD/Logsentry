@@ -1,4 +1,5 @@
 #include "logsentry/config.hpp"
+#include "logsentry/report.hpp"
 #include "logsentry/credential.hpp"
 #include "logsentry/evidence.hpp"
 #include "logsentry/locking.hpp"
@@ -40,6 +41,7 @@ void print_audit_summary(const logsentry::json &report) {
     }
     std::cout << logsentry::json{{"run_id", report.value("run_id", "")},
                                  {"risk_level", report.value("risk_level", "")},
+                                 {"analysis_mode", report.value("analysis_mode", "fast")},
                                  {"status", report.value("status", "")},
                                  {"summary", summary}}.dump() << '\n';
 }
@@ -524,6 +526,15 @@ int main(int argc, char **argv) {
             std::cout << result.dump(2) << '\n';
             return 0;
         }
+        if (cmd == "rules" && argc >= 4) {
+            if (std::string(argv[3]) == "export" && argc == 4)
+                std::cout << logsentry::export_rules(argv[2]) << '\n';
+            else if (std::string(argv[3]) == "import" && argc == 5)
+                logsentry::import_rules(argv[2], argv[4]);
+            else
+                throw std::runtime_error("usage: logsentryctl rules export | import FILE");
+            return 0;
+        }
         if (cmd == "validate-config" && argc >= 3) {
             logsentry::load_config(argv[2]);
             std::cout << "valid\n";
@@ -540,10 +551,18 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (cmd == "run" && argc >= 3) {
+            auto config = logsentry::load_config(argv[2]);
+            std::string source;
             bool dry = false, force = false, incremental = false, brief = false;
             for (int i = 3; i < argc; ++i) {
                 std::string option = argv[i];
-                if (option == "--dry-run")
+                if (option == "--mode" && i + 1 < argc)
+                    config.analysis_mode = argv[++i];
+                else if (option == "--job" && i + 1 < argc)
+                    config.job = argv[++i];
+                else if (option == "--source" && i + 1 < argc)
+                    source = argv[++i];
+                else if (option == "--dry-run")
                     dry = true;
                 else if (option == "--summary")
                     brief = true;
@@ -556,8 +575,20 @@ int main(int argc, char **argv) {
             }
             if (force && incremental)
                 throw std::runtime_error("incompatible run options");
-            auto result = logsentry::run_pipeline(logsentry::load_config(argv[2]), dry, force,
-                                                  incremental);
+            if (!source.empty()) {
+                config.journal_enabled = config.journal_enabled && source == "journal";
+                bool found = config.journal_enabled;
+                for (auto &file : config.files) {
+                    file.enabled = file.enabled && file.name == source;
+                    found |= file.enabled;
+                }
+                if (!found)
+                    throw std::runtime_error("unknown or disabled log source: " + source);
+            }
+            if (force && config.job.empty())
+                config.job = "manual-" + config.analysis_mode + "-" + logsentry::sha256_hex(source).substr(0, 12);
+            logsentry::validate_config(config);
+            auto result = logsentry::run_pipeline(config, dry, force, incremental);
             if (dry)
                 std::cout << result.dump(2) << '\n';
             else if (brief)
@@ -566,7 +597,13 @@ int main(int argc, char **argv) {
                 std::cout << "status=" << result.value("status", "")
                           << " risk=" << result.value("risk_level", "")
                           << " mode=" << result.value("mode", "")
+                          << " analysis=" << result.value("analysis_mode", "fast")
                           << " run_id=" << result.value("run_id", "") << '\n';
+            if (!dry && !brief && result.contains("run_id")) {
+                auto id = result.at("run_id").get<std::string>();
+                auto folder = logsentry::report_folder(id, result.value("risk_level", "none"));
+                std::cout << "report=" << (config.report_dir / folder / (id + ".md")).string() << '\n';
+            }
             return 0;
         }
         if (cmd == "notify" && argc >= 4) {

@@ -17,7 +17,8 @@ json read_versioned_json(const std::filesystem::path &path, json fallback);
 
 class StateStore {
   public:
-    explicit StateStore(std::filesystem::path state_dir, std::filesystem::path spool_dir = {});
+    explicit StateStore(std::filesystem::path state_dir, std::filesystem::path spool_dir = {},
+                        const std::string &job = {});
     json load_collector() const;
     json load_analysis() const;
     void save_collector(json value) const;

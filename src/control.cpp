@@ -377,7 +377,14 @@ void validate_action_args(const Command &command) {
             !command.args.at("page").is_number_unsigned() || command.args.at("page") < 1 ||
             command.args.at("page") > 32))
             throw std::runtime_error("invalid sources page");
-    } else if (command.action == "status" || command.action == "run_now" || command.action == "latest" ||
+    } else if (command.action == "run_now") {
+        if (!command.args.empty()) {
+            const auto mode = command.args.value("mode", "");
+            if (command.args.size() != 1 || (mode != "fast" && mode != "balanced" && mode != "deep") ||
+                (mode == "deep" && command.approval_level != "totp"))
+                throw std::runtime_error("invalid run mode or missing approval");
+        }
+    } else if (command.action == "status" || command.action == "latest" ||
                command.action == "notification_test") {
         if (!command.args.empty())
             throw std::runtime_error("control action arguments are not allowlisted");
@@ -416,7 +423,7 @@ void check_common(const Command &command) {
     const auto issued = parse_time(command.issued_at);
     const auto expires = parse_time(command.expires_at);
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    if (expires <= issued || expires - issued > 600 || issued > now + 60 || expires < now)
+    if (expires <= issued || expires - issued > (command.server_id == "_gateway" && command.action == "update" ? 4500 : 600) || issued > now + 60 || expires < now)
         throw std::runtime_error("control command is expired or has an invalid lifetime");
     if (command.approval_level != "none" && command.approval_level != "totp")
         throw std::runtime_error("unknown control approval level");
@@ -613,7 +620,7 @@ void validate_unsigned_command_shape(const Command &command) {
     const auto issued = parse_time(command.issued_at);
     const auto expires = parse_time(command.expires_at);
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    if (expires <= issued || expires - issued > 600 || issued > now + 60 || expires < now)
+    if (expires <= issued || expires - issued > (command.server_id == "_gateway" && command.action == "update" ? 4500 : 600) || issued > now + 60 || expires < now)
         throw std::runtime_error("unsigned control command is expired or has an invalid lifetime");
     if (command.approval_level != "none" && command.approval_level != "totp")
         throw std::runtime_error("unsigned control approval level is invalid");

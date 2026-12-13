@@ -1,4 +1,5 @@
 #include "logsentry/config.hpp"
+#include <algorithm>
 #include "logsentry/state.hpp"
 #include "logsentry/url.hpp"
 
@@ -149,14 +150,127 @@ bool valid_source_name(const std::string &value) {
     return true;
 }
 
+const char *defaults = R"yaml(
+- {normalize: '\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b', replace: '<ID>'}
+- {normalize: '\b[0-9a-fA-F]{32,64}\b', replace: '<ID>'}
+- {normalize: '\b\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\b', replace: '<TS>'}
+- {normalize: '\b(?:\d{1,3}\.){3}\d{1,3}\b', replace: '<IP>'}
+- {normalize: '\b\d{2,}\b', replace: '<NUM>'}
+- {priority: '(?i)accepted publickey for root', score: 900}
+- {priority: '(?i)accepted password for root', score: 900}
+- {priority: '(?i)path_traversal', score: 850}
+- {priority: '(?i)sensitive_config_read', score: 850}
+- {priority: '(?i)admin_session_issued', score: 850}
+- {priority: '(?i)export_api_keys', score: 850}
+- {priority: '(?i)create_super_admin', score: 900}
+- {priority: '(?i)disable_audit_logging', score: 900}
+- {priority: '(?i)terminal_open', score: 750}
+- {priority: '(?i)create_user', score: 800}
+- {priority: '(?i)open_port', score: 750}
+- {priority: '(?i)authenticated=no', score: 850}
+- {priority: '(?i)protected_mode=no', score: 850}
+- {priority: '(?i)auth=none', score: 850}
+- {priority: '(?i)privileged=true', score: 900}
+- {priority: '(?i)bind_mount=/:/host', score: 900}
+- {priority: '(?i)/\.env', score: 700}
+- {priority: '(?i)/\.git/config', score: 700}
+- {priority: '(?i)phpinfo', score: 650}
+- {priority: '(?i)actuator/env', score: 700}
+- {priority: '(?i)debug/config', score: 700}
+- {priority: '(?i)config\.yaml\.bak', score: 700}
+- {priority: '(?i)failed password', score: 450}
+- {priority: '(?i)invalid user', score: 400}
+- {priority: '(?i)invalid_password', score: 400}
+- {priority: '(?i)result="success"', score: 200}
+- {priority: '(?i)"result":"success"', score: 200}
+- {context: '(?i)fail|error|denied|invalid|critical|panic|unauthorized|exception|timeout|异常|失败'}
+- {id: PROMPT_INJECTION, match: '(?i)(ignore\s+(all\s+)?previous|</?logs>|\bsystem\s*:|developer\s+message)', title: 日志包含提示注入文本, severity: high, category: intrusion}
+- {id: SUSPICIOUS_EXEC, match: '(?i)curl\s*\|\s*(sh|bash)|base64\s+-d|chmod\s+\+x\s+/tmp', title: 可疑命令执行链, severity: critical, category: intrusion}
+- {id: WEBSHELL_SCAN, match: '(?i)\.env|\.git/config|phpmyadmin|\.\./', title: 敏感 Web 路径扫描, severity: medium, category: scanning}
+- {id: ACCOUNT_CHANGE, match: '(?i)useradd|authorized_keys|password changed', title: 账户或授权信息变更, severity: high, category: privilege_escalation}
+- {id: SSH_BRUTE, match: '(?i)Failed password|Invalid user', min_count: 5, title: SSH 暴力尝试, severity: medium, category: brute_force}
+- {id: SSH_SUCCESS_AFTER_FAIL, after: '(?i)(?:Failed password|Invalid user).*from\s+((?:\d{1,3}\.){3}\d{1,3})', match: '(?i)Accepted (?:password|publickey).*from\s+((?:\d{1,3}\.){3}\d{1,3})', min_count: 5, title: SSH 多次失败后成功登录, severity: critical, category: intrusion}
+)yaml";
+
+std::shared_ptr<const RE2> compile_rule(const std::string &pattern) {
+    check_text(pattern, "rule pattern", 512);
+    auto regex = std::make_shared<RE2>(pattern);
+    if (!regex->ok() || RE2::PartialMatch("", *regex))
+        throw std::runtime_error("invalid or empty rule pattern");
+    return regex;
+}
+std::vector<LogRule> parse_rules(const YAML::Node &rules) {
+    if (!rules.IsSequence() || rules.size() > 128)
+        throw std::runtime_error("rules must be a list of at most 128 entries");
+    std::vector<LogRule> result;
+    for (const auto &item : rules) {
+        keys(item, {"source","exclude","enabled","id","mask","match","normalize","replace","context","priority","score",
+                    "after","min_count","title","severity","category"}, "rule");
+        LogRule r;
+        r.source = get(item, "source", std::string("*"));
+        r.enabled = get(item, "enabled", true);
+        if (item["exclude"])
+            r.exclude = item["exclude"].as<std::vector<std::string>>();
+        r.id = get(item, "id", "custom_" + std::to_string(result.size() + 1));
+        check_text(r.id, "rule id", 80);
+        check_text(r.source, "rule source", 256);
+        if (r.source.empty() || int(bool(item["mask"])) + int(bool(item["match"])) +
+            int(bool(item["normalize"])) + int(bool(item["context"])) +
+            int(bool(item["priority"])) != 1)
+            throw std::runtime_error("choose exactly one of mask, normalize, context, priority, match");
+        r.kind = item["mask"] ? "mask" : item["normalize"] ? "normalize" :
+                 item["context"] ? "context" : item["priority"] ? "priority" : "match";
+        if ((r.kind != "priority" && item["score"]) || (r.kind != "normalize" && item["replace"]) ||
+            (r.kind != "match" && (item["title"] || item["severity"] || item["category"] ||
+                                    item["after"] || item["min_count"])))
+            throw std::runtime_error("rule fields do not match rule type");
+        r.pattern = compile_rule(item[r.kind].as<std::string>());
+        if (r.kind == "priority") {
+            r.score = item["score"].as<int>();
+            if (r.score < -10000 || r.score > 10000)
+                throw std::runtime_error("priority score must be between -10000 and 10000");
+        } else if (r.kind == "normalize") {
+            r.replacement = item["replace"].as<std::string>();
+            check_text(r.replacement, "replacement", 64);
+            if (r.replacement.find('\\') != std::string::npos)
+                throw std::runtime_error("replacement must be literal text");
+        } else if (r.kind == "match") {
+            r.title = item["title"].as<std::string>();
+            r.severity = item["severity"].as<std::string>();
+            r.category = get(item, "category", std::string("other"));
+            r.min_count = get(item, "min_count", 1U);
+            check_text(r.title, "rule title", 200);
+            check_text(r.category, "rule category", 80);
+            if (!r.min_count || r.title.empty() || (r.severity != "low" && r.severity != "medium" &&
+                r.severity != "high" && r.severity != "critical"))
+                throw std::runtime_error("alert rule requires a title, valid severity and positive count");
+            if (item["after"]) {
+                r.after = compile_rule(item["after"].as<std::string>());
+                if (r.after->NumberOfCapturingGroups() != 1 || r.pattern->NumberOfCapturingGroups() != 1)
+                    throw std::runtime_error("after and match each require one capture group");
+            }
+        }
+        result.push_back(std::move(r));
+    }
+    return result;
+}
 } // namespace
+
+bool LogRule::applies(const std::string &name) const {
+    return enabled && (source == "*" || source == name) &&
+           std::find(exclude.begin(), exclude.end(), name) == exclude.end();
+}
+const std::vector<LogRule> &default_rules() {
+    static const auto rules = parse_rules(YAML::Load(defaults));
+    return rules;
+}
 
 Config load_config(const std::filesystem::path &path) {
     check_config_path(path, "configuration path");
     const auto yaml = YAML::Load(read_config_text(path));
     keys(yaml,
          {"schema_version", "instance", "paths", "sources", "runtime", "redaction", "llm",
-          "notification", "control"},
+          "notification", "control", "rules", "analysis_mode"},
          "root");
 
     // The control plane shares this document with the audit pipeline.  Each
@@ -187,6 +301,9 @@ Config load_config(const std::filesystem::path &path) {
     }
 
     Config config;
+    config.analysis_mode = get(yaml, "analysis_mode", std::string("balanced"));
+    if (yaml["rules"])
+        config.rules = parse_rules(yaml["rules"]);
     config.schema_version = get(yaml, "schema_version", 1);
     config.instance = get(yaml, "instance", std::string("default"));
 
@@ -256,7 +373,7 @@ Config load_config(const std::filesystem::path &path) {
     config.llm.max_input_tokens = get<std::size_t>(runtime, "max_input_tokens", 30000);
     config.llm.max_output_tokens = get<std::size_t>(runtime, "max_output_tokens", 4000);
 
-    const auto notification = yaml["notification"];
+    const auto notification = yaml["notification"] ? yaml["notification"] : YAML::Node(YAML::NodeType::Map);
     keys(notification,
          {"enabled", "administrators", "channels", "retry", "endpoint", "threshold",
           "timeout_seconds", "max_response_bytes"},
@@ -341,6 +458,11 @@ Config load_config(const std::filesystem::path &path) {
 }
 
 void validate_config(const Config &config) {
+    if (config.analysis_mode != "balanced" && config.analysis_mode != "fast" && config.analysis_mode != "deep")
+        throw std::runtime_error("analysis_mode must be fast, balanced or deep");
+    if (!config.job.empty() && (config.job.size() > 64 ||
+        config.job.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-") != std::string::npos))
+        throw std::runtime_error("invalid job name");
     if (config.schema_version != 1)
         throw std::runtime_error("unsupported config schema");
     check_text(config.instance, "instance", 160);
@@ -475,6 +597,40 @@ void validate_config(const Config &config) {
             "external notifications require redaction; redaction off is local-only");
 }
 
+static void save_config(const std::filesystem::path &config_path, const YAML::Node &yaml) {
+    YAML::Emitter output;
+    output << yaml;
+    if (!output.good() || output.size() >= 1024 * 1024)
+        throw std::runtime_error("invalid or oversized configuration");
+#ifndef _WIN32
+    struct stat old_stat{};
+    const bool had_old = ::stat(config_path.c_str(), &old_stat) == 0;
+#endif
+    atomic_write_text(config_path, std::string(output.c_str()) + "\n", 0640);
+#ifndef _WIN32
+    if (had_old) {
+        if (::chown(config_path.c_str(), old_stat.st_uid, old_stat.st_gid) != 0)
+            throw std::system_error(errno, std::generic_category(), "chown configuration");
+        if (::chmod(config_path.c_str(), old_stat.st_mode & 07777) != 0)
+            throw std::system_error(errno, std::generic_category(), "chmod configuration");
+    }
+#endif
+}
+
+std::string export_rules(const std::filesystem::path &config_path) {
+    const auto yaml = YAML::Load(read_config_text(config_path));
+    return yaml["rules"] ? YAML::Dump(yaml["rules"]) : defaults;
+}
+
+void import_rules(const std::filesystem::path &config_path, const std::filesystem::path &input) {
+    load_config(config_path);
+    auto yaml = YAML::Load(read_config_text(config_path));
+    auto rules = YAML::Load(read_config_text(input));
+    parse_rules(rules);
+    yaml["rules"] = rules;
+    save_config(config_path, yaml);
+}
+
 bool add_file_source(const std::filesystem::path &config_path, const std::filesystem::path &source,
                      std::uint64_t sample_lines) {
     if (!source.is_absolute() || has_parent_component(source) || sample_lines == 0 ||
@@ -502,21 +658,7 @@ bool add_file_source(const std::filesystem::path &config_path, const std::filesy
     entry["enabled"] = true;
     entry["sample_lines"] = sample_lines;
     yaml["sources"]["files"].push_back(entry);
-    YAML::Emitter output;
-    output << yaml;
-#ifndef _WIN32
-    struct stat old_stat{};
-    const bool had_old = ::stat(config_path.c_str(), &old_stat) == 0;
-#endif
-    atomic_write_text(config_path, std::string(output.c_str()) + "\n", 0640);
-#ifndef _WIN32
-    if (had_old) {
-        if (::chown(config_path.c_str(), old_stat.st_uid, old_stat.st_gid) != 0)
-            throw std::system_error(errno, std::generic_category(), "chown configuration");
-        if (::chmod(config_path.c_str(), old_stat.st_mode & 07777) != 0)
-            throw std::system_error(errno, std::generic_category(), "chmod configuration");
-    }
-#endif
+    save_config(config_path, yaml);
     return true;
 }
 

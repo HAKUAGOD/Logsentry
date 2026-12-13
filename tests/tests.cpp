@@ -120,6 +120,70 @@ int main() {
         daily.prompt_dir = tmp / "prompts";
         daily.journal_enabled = false;
         daily.llm.enabled = false;
+        {
+            const auto log = tmp / "app.log";
+            const auto config = tmp / "app.yaml";
+            const auto rules = tmp / "rules.yaml";
+            std::ofstream(log) << "normal 123\nuseradd 123 tenant-ABC\nnormal 456\n";
+            std::ofstream(config) << "schema_version: 1\npaths: {state_dir: /tmp/s, spool_dir: /tmp/p, "
+                                     "report_dir: /tmp/r, lock_file: /tmp/l, prompt_dir: /tmp/m}\n"
+                                     "sources: {journal: {enabled: false}, files: []}\n";
+            const auto defaults = logsentry::export_rules(config);
+            std::ofstream(rules) << "- {match: '[', title: broken, severity: high}\n";
+            bool invalid = false;
+            try {
+                logsentry::import_rules(config, rules);
+            } catch (const std::exception &) {
+                invalid = true;
+            }
+            CHECK(invalid && logsentry::export_rules(config) == defaults);
+            std::ofstream(rules) << "[]\n";
+            logsentry::import_rules(config, rules);
+            auto c = daily;
+            c.files.push_back({"app", log});
+            c.rules = logsentry::load_config(config).rules;
+            CHECK(c.rules.empty());
+            auto empty = logsentry::run_pipeline(c, true, true);
+            logsentry::Event scored;
+            scored.source = "app";
+            scored.message = "privileged=true";
+            logsentry::BoundedAggregator without_rules(10, "basic", "", c.rules);
+            without_rules.consume(scored);
+            CHECK(logsentry::security_priority(without_rules.finish().front()) == 0);
+            CHECK(empty.at("local_findings").empty() && empty.at("aggregates").size() == 3);
+            std::ofstream(rules) << "- {source: app, mask: 'tenant-[A-Z]+'}\n"
+                                    "- {normalize: '[0-9]+', replace: '<N>'}\n"
+                                    "- {match: normal, title: repeated, min_count: 2, severity: medium}\n"
+                                    "- {match: useradd, title: ignored, enabled: false, severity: high}\n"
+                                    "- {match: useradd, exclude: [app], title: excluded, severity: critical}\n";
+            logsentry::import_rules(config, rules);
+            c.rules = logsentry::load_config(config).rules;
+            auto balanced = logsentry::run_pipeline(c, true, true);
+            CHECK(balanced.at("aggregates").size() == 2 && balanced.at("local_findings").size() == 1);
+            CHECK(balanced.at("snippets").size() == 3 && balanced.dump().find("tenant-ABC") == std::string::npos);
+            c.analysis_mode = "fast";
+            c.job = "hourly";
+            auto fast = logsentry::run_pipeline(c, false, false, true);
+            auto id = fast.at("run_id").get<std::string>();
+            CHECK(fs::exists(c.report_dir / id.substr(0, 10) / "medium" / (id + ".md")));
+            CHECK(!logsentry::StateStore(c.state_dir, c.spool_dir).read_spool_summary(id).contains("snippets"));
+            c.analysis_mode = "deep";
+            c.job = "monthly";
+            std::ofstream more(log, std::ios::app);
+            for (int n = 0; n < 600; ++n)
+                more << "event " << n << "\n";
+            more.close();
+            c.limits.max_lines = 1000;
+            auto deep = logsentry::run_pipeline(c, true, false, true);
+            CHECK(deep.at("deep_records") == 603 && deep.at("chunks") >= 3);
+            c.job = "hourly";
+            CHECK(logsentry::run_pipeline(c, true, false, true).at("deep_records") == 600);
+            std::ofstream(rules) << defaults;
+            logsentry::import_rules(config, rules);
+            c.rules = logsentry::load_config(config).rules;
+            CHECK(c.rules.size() == logsentry::default_rules().size());
+            CHECK(logsentry::run_pipeline(c, true, true).at("local_findings").size() == 1);
+        }
         logsentry::StateStore daily_state(daily.state_dir, daily.spool_dir);
         daily_state.mark_analysis_complete(
             today,
@@ -409,6 +473,12 @@ int main() {
             CHECK(rejected_command(update));
             sources.args["page"] = 0u;
             CHECK(rejected_command(sources));
+            auto deep = logsentry::control::make_command("web01", "run_now", {{"mode", "deep"}}, "123", "none", 120);
+            CHECK(rejected_command(deep));
+            deep.approval_level = "totp";
+            CHECK(!rejected_command(deep));
+            deep.args["mode"] = "invalid";
+            CHECK(rejected_command(deep));
             sources.args["page"] = 32u;
             CHECK(!rejected_command(sources));
             sources.args["page"] = 33u;

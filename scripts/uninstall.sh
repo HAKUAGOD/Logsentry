@@ -37,6 +37,13 @@ if test "$purge" -eq 1; then
 fi
 printf '%s\n' "$paths"
 test "$dry" -eq 1 && exit 0
+for timer in /etc/systemd/system/logsentry-job-*.timer; do
+  test -f "$timer" || continue
+  unit=$(basename "$timer" .timer)
+  systemctl disable --now "$unit.timer" || true
+  systemctl stop "$unit.service" || true
+  rm -f -- "$timer" "/etc/systemd/system/$unit.service"
+done
 systemctl disable --now logsentry.service logsentry.timer logsentry-notify.service logsentry-notify.timer \
   logsentry-control-broker.service logsentry-control-broker.socket logsentry-control-agent.service \
   logsentry-approvald.service logsentry-gatewayd.service \

@@ -233,11 +233,13 @@ json read_versioned_json(const fs::path &path, json fallback) {
     }
 }
 
-StateStore::StateStore(fs::path state, fs::path spool)
+StateStore::StateStore(fs::path state, fs::path spool, const std::string &job)
     : state_dir_(fs::absolute(std::move(state))),
       spool_dir_(spool.empty() ? state_dir_ / "spool" : fs::absolute(std::move(spool))),
-      collector_path_(state_dir_ / "collector-state.json"),
+      collector_path_(state_dir_ / (job.empty() ? "collector-state.json" : "collector-job-" + job + ".json")),
       analysis_path_(state_dir_ / "analysis-state.json") {
+    if (!job.empty())
+        ensure_run_id(job);
     if (state_dir_.empty() || spool_dir_.empty())
         throw StateError("state directory is empty");
 }

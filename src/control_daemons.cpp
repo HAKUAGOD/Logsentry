@@ -557,6 +557,10 @@ std::string run_auditor(const BrokerSettings &settings, const Command &command) 
         args.insert(args.end(), {"-p", "ReadWritePaths=/var/lib/logsentry /var/log/logsentry /run/logsentry",
                                  "--", settings.logsentry_bin.string(), "run",
                                  settings.logsentry_config.string(), "--force-full", "--summary"});
+        if (command.args.contains("mode"))
+            args.insert(args.end(), {"--mode", command.args.at("mode").get<std::string>()});
+        else if (command.approval_level != "totp" && load_config(settings.logsentry_config).analysis_mode == "deep")
+            throw ActionFailure("deep_requires_totp", 0);
     }
     return run_fixed_program("/usr/bin/systemd-run", args, timeout + 5);
 }
@@ -621,7 +625,10 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
             run_fixed_program("/usr/bin/systemctl", {"restart", "logsentry.timer"}, 30);
             result.data = {{"interval", interval}};
         } else if (command.action == "update") {
-            if (command.args.at("node_key_id") != control::key_id(settings.node_public_key))
+            const bool self = command.server_id == "_gateway";
+            if (self != fs::exists("/etc/logsentry/keys/controller.key") ||
+                command.args.at("node_key_id") != control::key_id(
+                    self ? settings.controller_public_key : settings.node_public_key))
                 throw ActionFailure("node_changed", 0);
             run_fixed_program("/usr/bin/systemd-run",
                 {"--quiet", "--collect", "--unit=logsentry-update", "-p", "Nice=10",
@@ -676,6 +683,8 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
         std::cerr << "task=" << command.command_id << " action=" << command.action
                   << " failed reason=" << result.code << '\n';
     result.finished_at = utc_now();
+    if (command.server_id == "_gateway")
+        return result; // Local socket response, no agent signing key on standalone gateways.
     return sign_result(settings, std::move(result));
 }
 #endif
@@ -698,7 +707,11 @@ int broker_impl(const fs::path &config_path) {
         try {
             const auto request = json::parse(read_line(client));
             const auto command = request.get<Command>();
-            control::validate_command_shape(command, settings.server_id, settings.controller_public_key);
+            const bool self = command.server_id == "_gateway";
+            if ((self && command.action != "update") || (!self && !fs::exists(settings.node_private_key)))
+                throw std::runtime_error("invalid broker target");
+            control::validate_command_shape(command, self ? "_gateway" : settings.server_id,
+                                            settings.controller_public_key);
             if (!control::accept_sqlite_replay(settings.replay_database, command.command_id, command.nonce,
                                                "commands"))
                 throw std::runtime_error("replayed control command");
@@ -1411,7 +1424,7 @@ class GatewayStore {
         std::lock_guard<std::mutex> guard(mutex_);
         sqlite3_stmt *statement = nullptr;
         prepare(statement, "INSERT INTO commands(command_id,server_id,parent_id,payload,state,created_at,expires_at) "
-                           "VALUES(?1,?2,?3,?4,'queued',?5,?6)");
+                           "VALUES(?1,?2,?3,?4,CASE WHEN ?2='_gateway' THEN 'waiting' ELSE 'queued' END,?5,?6)");
         bind_text(statement, 1, command.command_id);
         bind_text(statement, 2, command.server_id);
         bind_text(statement, 3, command.parent_id);
@@ -1490,7 +1503,7 @@ class GatewayStore {
         prepare(statement, "UPDATE commands SET state=?1,result=?2,leased_until=0,"
                           "expires_at=CASE WHEN ?1='updating' THEN ?5+3600 ELSE expires_at END WHERE command_id=?3 AND "
                           "server_id=?4 AND state IN ('queued','leased') AND expires_at > ?5");
-        bind_text(statement, 1, original.action == "update" && value.status == "accepted" ? "updating" :
+        bind_text(statement, 1, original.action == "update" ? (value.status == "accepted" ? "updating" : "failed") :
                   value.status == "ok" || value.status == "accepted" ? "complete" : "failed");
         bind_text(statement, 2, json(value).dump().substr(0, control::max_message_bytes));
         bind_text(statement, 3, value.command_id);
@@ -1514,6 +1527,47 @@ class GatewayStore {
             }
         }
         return changed;
+    }
+
+    // The signed gateway command is inserted last. A restart must not lose the barrier.
+    std::optional<Command> take_gateway_update(bool &cancel) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        sqlite3_stmt *st = nullptr;
+        prepare(st, "SELECT g.payload,g.expires_at<=?1 OR EXISTS(SELECT 1 FROM commands n WHERE "
+                    "n.parent_id=g.parent_id AND n.server_id!='_gateway' AND n.state!='complete' AND "
+                    "(n.state NOT IN ('queued','leased','updating') OR n.expires_at<=?1)),"
+                    "EXISTS(SELECT 1 FROM commands n WHERE n.parent_id=g.parent_id AND "
+                    "n.server_id!='_gateway' AND n.state!='complete') FROM commands g "
+                    "WHERE g.server_id='_gateway' AND g.state='waiting' ORDER BY g.rowid LIMIT 1");
+        sqlite3_bind_int64(st, 1, unix_now());
+        std::string payload;
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            cancel = sqlite3_column_int(st, 1);
+            if (cancel || !sqlite3_column_int(st, 2))
+                payload = column_text(st, 0);
+        }
+        sqlite3_finalize(st);
+        if (payload.empty())
+            return std::nullopt;
+        auto cmd = json::parse(payload).get<Command>();
+        prepare(st, "UPDATE commands SET state=?1,expires_at=?2 WHERE command_id=?3");
+        bind_text(st, 1, cancel ? "cancelled" : "updating");
+        sqlite3_bind_int64(st, 2, unix_now() + 3600);
+        bind_text(st, 3, cmd.command_id);
+        step_done(st);
+        sqlite3_finalize(st);
+        return cmd;
+    }
+
+    bool update_busy() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        sqlite3_stmt *st = nullptr;
+        prepare(st, "SELECT 1 FROM commands WHERE state IN ('queued','leased','waiting','updating') "
+                    "AND expires_at>?1 AND json_extract(payload,'$.action')='update' LIMIT 1");
+        sqlite3_bind_int64(st, 1, unix_now());
+        bool busy = sqlite3_step(st) == SQLITE_ROW;
+        sqlite3_finalize(st);
+        return busy;
     }
 
     std::string finish_update(const std::string &server, const json &status) {
@@ -1665,9 +1719,9 @@ class GatewayStore {
             "json_extract(payload,'$.action'),json_extract(payload,'$.requested_by'),"
             "state,command_id,expires_at FROM commands WHERE ?1='/auditlog' OR "
             "(json_extract(payload,'$.requested_by')=?2 AND ("
-            "(?1='/pending' AND state IN ('queued','leased','updating') AND expires_at>?3) OR "
+            "(?1='/pending' AND state IN ('queued','leased','waiting','updating') AND expires_at>?3) OR "
             "(?1='/failed' AND (state IN ('failed','expired') OR "
-            "(state IN ('queued','leased','updating') AND expires_at<=?3))))) ORDER BY rowid DESC LIMIT 10");
+            "(state IN ('queued','leased','waiting','updating') AND expires_at<=?3))))) ORDER BY rowid DESC LIMIT 10");
         bind_text(statement, 1, view);
         bind_text(statement, 2, administrator);
         const auto now = unix_now();
@@ -1677,7 +1731,7 @@ class GatewayStore {
             auto state = column_text(statement, 4);
             if ((state == "leased" || state == "queued" || state == "updating") && sqlite3_column_int64(statement, 6) <= now)
                 state = "expired";
-            const auto label = state == "queued" ? "等待机器接收" : state == "leased" ? "已接收" :
+            const auto label = state == "waiting" ? "等待其他机器更新完成" : state == "queued" ? "等待机器接收" : state == "leased" ? "已接收" :
                 state == "failed" ? "失败" : state == "expired" ? "已过期" : state == "cancelled" ? "已取消" :
                 state == "updating" ? "更新中" : action == "uninstall" ? "已安排卸载" : "已完成";
             result += "\n" + column_text(statement, 0) + "  " + column_text(statement, 1) +
@@ -2008,11 +2062,12 @@ constexpr MenuEntry menu[] = {
     {"servers", "", "列出机器和 IP，点选一台进行管理"},
     {"versions", "", "查看各机器上次报告的版本，选择更新目标"},
     {"update", " web01", "更新指定机器，保留配置和数据，需动态码"},
+    {"update_gateway", "", "只更新网关，保留配置和数据，需动态码"},
     {"update_all", "", "一次确认更新所有可更新的机器，需动态码"},
     {"unlinked", "", "只看生成过接入包、还没连上过的机器"},
     {"server", " web01", "只打开这台机器的操作面板"},
     {"status", " web01", "查看定时检查、检查周期和 AI 是否开启"},
-    {"run", " web01", "现在检查这台机器的日志，完成后发来摘要"},
+    {"run", " web01 [fast|balanced|deep]", "现在检查日志，深度检查需动态码"},
     {"result", " web01", "看上次检查结果，不重新检查"},
     {"sources", " web01", "查看日志路径，点按钮启用、停用或移除，修改需动态码"},
     {"addlog", " web01 /var/log/nginx/access.log", "添加日志文件，需动态码"},
@@ -2043,8 +2098,40 @@ class GatewayApp {
         store_.import_servers(servers);
     }
 
+    void advance_gateway_update() {
+        std::ifstream progress("/usr/share/logsentry/update-state");
+        std::string task, phase;
+        if (progress >> task >> phase) {
+            auto owner = store_.finish_update("_gateway", {{"update_task", task}, {"update_phase", phase},
+                                                          {"build", LOGSENTRY_BUILD_ID}});
+            if (!owner.empty())
+                send_text(std::stoll(owner), phase == "done" ? "网关更新成功，已恢复服务。" :
+                          "网关更新失败，请查看 /failed。");
+        }
+        bool cancel = false;
+        const auto cmd = store_.take_gateway_update(cancel);
+        if (!cmd)
+            return;
+        const auto chat = std::stoll(cmd->requested_by);
+        if (cancel) {
+            send_text(chat, "有机器更新失败或超时，已取消网关更新。请用 /failed 查看。");
+            return;
+        }
+        try {
+            auto reply = json::parse(broker_request("/run/logsentry-control/broker.sock", *cmd));
+            if (reply.value("status", "") != "accepted")
+                throw std::runtime_error("gateway update rejected");
+        } catch (...) {
+            store_.finish_update("_gateway", {{"update_task", cmd->command_id}, {"update_phase", "failed"}});
+            send_text(chat, "网关未能启动更新，请在网关查看 logsentryctl logs。");
+            return;
+        }
+        send_text(chat, "开始更新网关，重启时会短暂离线。");
+    }
+
     void poll_once() {
         refresh_registry();
+        advance_gateway_update();
         if (!menu_registered_) {
             menu_registered_ = true;
             json commands = json::array();
@@ -2259,7 +2346,7 @@ class GatewayApp {
                     const auto risk = data.value("risk_level", "");
                     const auto level = risk == "none" ? "无" : risk == "low" ? "低" : risk == "medium" ? "中" :
                                        risk == "high" ? "高" : risk == "critical" ? "极高" : "未知";
-                    text += std::string(command.action == "latest" ? "上次检查" : "本次检查") + " · 风险等级 " + level +
+                    text += std::string(command.action == "latest" ? "上次检查" : "本次检查") + " · " + data.value("analysis_mode", "fast") + " · 风险等级 " + level +
                             (data.value("status", "") == "complete" ? "" : "（分析未完成）") +
                             "\n" + data.value("summary", "") + "\n报告编号 " + id;
                 }
@@ -2391,6 +2478,8 @@ class GatewayApp {
 
     void queue_batch(const std::vector<Command> &commands, const std::string &administrator,
                     const std::string &totp, std::int64_t chat_id) {
+        if (!commands.empty() && commands.front().action == "update" && store_.update_busy())
+            throw std::runtime_error("another update is active");
         const auto approved = approve_batch(commands, administrator, totp);
         if (!approved)
             throw std::runtime_error("approval service rejected batch");
@@ -2399,7 +2488,9 @@ class GatewayApp {
         store_.audit("tg:" + administrator, "batch_queued",
                      approved->front().parent_id + ":" + std::to_string(approved->size()));
         if (approved->front().action == "update")
-            send_text(chat_id, "已安排 " + std::to_string(approved->size()) + " 台机器更新，等待各机领取。");
+            send_text(chat_id, approved->back().server_id == "_gateway"
+                ? (approved->size() == 1 ? "已确认更新网关。" : "已安排更新，其他机器全部成功后再更新网关。")
+                : "已安排 " + std::to_string(approved->size()) + " 台机器更新，等待各机领取。");
         else
             send_text(chat_id, "已安排检查 " + std::to_string(approved->size()) +
                                   " 台机器，每次最多检查 3 台。");
@@ -2479,13 +2570,19 @@ class GatewayApp {
             nav.push_back(button("上一页", store_.new_handle({{"action", "versions"}, {"first", first - 8}})));
         if (end < servers.size())
             nav.push_back(button("下一页", store_.new_handle({{"action", "versions"}, {"first", end}})));
+        text += "\n网关 · " LOGSENTRY_VERSION " · " + std::string(LOGSENTRY_BUILD_ID).substr(0, 8);
+        nav.push_back(button("更新网关", "/update_gateway"));
         nav.push_back(button("更新全部", "/update_all"));
         nav.push_back(button("刷新", "/versions"));
         rows.push_back(nav);
         send_text(chat_id, text + "\n未上报版本的旧机器需要先手动升级一次。", {{"inline_keyboard", rows}});
     }
 
-    void request_update(std::int64_t chat_id, const std::string &target) {
+    void request_update(std::int64_t chat_id, const std::string &target, bool gateway_only = false) {
+        if (store_.update_busy()) {
+            send_text(chat_id, "已有更新进行中，请用 /pending 查看。");
+            return;
+        }
         const auto servers = store_.list_servers();
         const auto *single = target.empty() ? nullptr : control::resolve_server(servers, target);
         if (!target.empty() && !single) {
@@ -2508,9 +2605,16 @@ class GatewayApp {
         std::vector<Command> commands;
         std::string names;
         unsigned current = 0, skipped = 0;
+        bool include_gateway = !single;
+        const auto local_cert = fs::exists("/etc/logsentry/tls/node.crt")
+            ? certificate_fingerprint("/etc/logsentry/tls/node.crt") : "";
         for (const auto &server : servers) {
-            if (single && &server != single)
+            if (gateway_only || (single && &server != single))
                 continue;
+            if (server.fingerprint == local_cert) {
+                include_gateway = true;
+                continue;
+            }
             if (!server.last_status.contains("build")) {
                 ++skipped;
                 continue;
@@ -2529,6 +2633,19 @@ class GatewayApp {
             names += (names.empty() ? "" : "、") + server.server_id;
             commands.push_back(std::move(command));
         }
+        if (include_gateway && commit != LOGSENTRY_BUILD_ID) {
+            if (commands.size() >= 50) {
+                send_text(chat_id, "含网关超过 50 台，请先分别更新部分机器。");
+                return;
+            }
+            auto self = control::make_command("_gateway", "update",
+                {{"node_key_id", control::key_id(config_.controller_public_key)}, {"commit", commit}},
+                admin, "totp", 4500);
+            self.parent_id = batch;
+            names += commands.empty() ? "网关" : "，全部成功后最后更新网关";
+            commands.push_back(std::move(self));
+        } else if (include_gateway)
+            ++current;
         std::string text = "公开版 main · " + commit.substr(0, 12) + "\n已是最新版 " +
             std::to_string(current) + " 台，未上报版本 " + std::to_string(skipped) + " 台。";
         if (commands.empty()) {
@@ -2612,7 +2729,9 @@ class GatewayApp {
                           "\n请在 5 分钟内回复当前 6 位动态码，放弃请发送 /cancel。");
                 return;
             }
-            const auto description = action == "schedule" ? "修改周期为 " + args.value("interval", "") :
+            const auto description = action == "run_now" && args.value("mode", "") == "deep" ?
+                "深度检查会将本次采集的全部日志脱敏后逐块发送给模型，用量较高。" :
+                action == "schedule" ? "修改周期为 " + args.value("interval", "") :
                 action == "addlog" ? "添加日志文件 " + args.value("path", "") +
                     "\n从下次检查起按现有设置分析，启用 AI 时可能发送日志片段。" :
                 action == "config_patch" ? (args.at("patches").at(0).at("value").get<bool>() ?
@@ -2685,7 +2804,7 @@ class GatewayApp {
                         const auto commands = pending->at("commands").get<std::vector<Command>>();
                         for (const auto &cmd : commands) {
                             control::GatewayServer current;
-                            if (cmd.action == "update" && (!store_.find_server(cmd.server_id, current) ||
+                            if (cmd.action == "update" && cmd.server_id != "_gateway" && (!store_.find_server(cmd.server_id, current) ||
                                 cmd.args.at("node_key_id") != control::key_id(current.node_public_key)))
                                 throw std::runtime_error("update target changed");
                         }
@@ -2731,6 +2850,8 @@ class GatewayApp {
         const auto administrator = std::to_string(chat_id);
         if (text == "/versions" || text == "/update") {
             show_versions(chat_id);
+        } else if (text == "/update_gateway") {
+            request_update(chat_id, "", true);
         } else if (text == "/update_all") {
             request_update(chat_id, "");
         } else if (verb == "/update" && text.size() > 8) {
@@ -2778,6 +2899,13 @@ class GatewayApp {
                     path = target.substr(split + 1);
                     target.resize(split);
                 }
+            } else if (verb == "/run" && target.rfind(' ') != std::string::npos) {
+                const auto split = target.rfind(' ');
+                const auto mode = target.substr(split + 1);
+                if (mode == "fast" || mode == "balanced" || mode == "deep") {
+                    args["mode"] = mode;
+                    target.resize(split);
+                }
             } else if (verb == "/sources" && target.rfind(" #") != std::string::npos) {
                 const auto split = target.rfind(" #");
                 const auto page = target.substr(split + 2);
@@ -2811,7 +2939,7 @@ class GatewayApp {
                 return;
             }
             dispatch(*server, schedule ? "schedule" : verb == "/sources" ? "sources" : verb == "/status" ? "status" :
-                              verb == "/result" ? "latest" : "run_now", args, chat_id, schedule);
+                              verb == "/result" ? "latest" : "run_now", args, chat_id, schedule || args.value("mode", "") == "deep");
         } else if (text == "/start" || text == "/help") {
             show_help(chat_id);
         } else if (text == "/servers" || text == "/unlinked") {
@@ -2861,7 +2989,7 @@ class GatewayApp {
         if (!authorized(user_id, chat_id, chat))
             return;
         const auto handle = callback.value("data", "");
-        if (handle == "/versions" || handle == "/update_all" ||
+        if (handle == "/versions" || handle == "/update_gateway" || handle == "/update_all" ||
             handle == "/servers" || handle == "/unlinked" || handle == "/cancel" ||
             handle == "/help" || handle == "/failed" || handle == "/pending" ||
             handle == "/auditlog" || handle == "/groups" || handle == "/copy" ||

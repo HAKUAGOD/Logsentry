@@ -1,6 +1,7 @@
 [Unit]
 Description=LogSentry central Telegram and mTLS gateway
-After=network-online.target logsentry-approvald.service
+Requires=logsentry-control-broker.socket
+After=logsentry-control-broker.socket network-online.target logsentry-approvald.service
 Wants=network-online.target
 
 [Service]

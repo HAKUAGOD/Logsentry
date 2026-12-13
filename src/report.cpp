@@ -47,6 +47,7 @@ void validate_report_id(const std::string &id) {
 std::string markdown_report(const json &r) {
     std::ostringstream o;
     o << "# LogSentry 审计报告\n\n- 实例：" << r.value("instance", "unknown")
+      << "\n- 分析策略：" << r.value("analysis_mode", "fast") << "\n- 任务：" << r.value("job", "default")
       << "\n- 模型：" << r.value("llm", json::object()).value("model", "unknown")
       << "\n- 检测时间：" << r.value("generated_at", "unknown")
       << "\n- 风险：" << report_risk_cn(r) << "\n- 模式：" << r.value("mode", "degraded")
@@ -104,6 +105,15 @@ json degraded_report(const std::vector<Finding> &f, const DataQuality &q,
             {"generated_at", utc_now()}};
 }
 
+std::filesystem::path report_folder(const std::string &id, const std::string &risk) {
+    validate_report_id(id);
+    auto day = id.substr(0, 10);
+    if (day.size() != 10 || day[4] != '-' || day[7] != '-' ||
+        day.find_first_not_of("0123456789-") != std::string::npos ||
+        (!rank(risk) && risk != "none"))
+        throw StateError("invalid report date or risk");
+    return std::filesystem::path(day) / risk;
+}
 std::string versioned_report_filename(const std::string &id, unsigned revision) {
     validate_report_id(id);
     if (revision == 0)
@@ -113,9 +123,9 @@ std::string versioned_report_filename(const std::string &id, unsigned revision) 
 void write_report_pair(const std::filesystem::path &dir, const std::string &id, const json &r) {
     write_report_pair(dir, id, r, r.value("revision", 0U));
 }
-void write_report_pair(const std::filesystem::path &dir, const std::string &id, const json &r,
+void write_report_pair(const std::filesystem::path &root, const std::string &id, const json &r,
                        unsigned revision) {
-    validate_report_id(id);
+    const auto dir = root / report_folder(id, r.value("risk_level", "none"));
     atomic_write_json(dir / (id + ".json"), r);
     if (revision > 0)
         atomic_write_json(dir / versioned_report_filename(id, revision), r);
