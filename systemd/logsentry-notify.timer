@@ -1,0 +1,11 @@
+[Unit]
+Description=Run LogSentry Telegram notification drain
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+Persistent=true
+Unit=logsentry-notify.service
+
+[Install]
+WantedBy=timers.target

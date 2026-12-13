@@ -1,0 +1,3 @@
+d /run/logsentry 0750 logsentry logsentry -
+d /run/logsentry-control 1770 root logsentry-control -
+d /run/logsentry-gateway 0750 logsentry-gateway logsentry-gateway -

@@ -1,0 +1,358 @@
+#include "logsentry/pipeline.hpp"
+#include "logsentry/baseline.hpp"
+#include "logsentry/credential.hpp"
+#include "logsentry/detect.hpp"
+#include "logsentry/journal.hpp"
+#include "logsentry/llm.hpp"
+#include "logsentry/locking.hpp"
+#include "logsentry/notify.hpp"
+#include "logsentry/preprocess.hpp"
+#include "logsentry/report.hpp"
+#include "logsentry/state.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <set>
+#include <sstream>
+
+namespace logsentry {
+namespace {
+std::string day() {
+    auto now = std::chrono::system_clock::now();
+    auto t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    std::ostringstream out;
+    out << std::put_time(&tm, "%Y-%m-%d");
+    return out.str();
+}
+std::string minute_run_id() {
+    auto now = std::chrono::system_clock::now();
+    auto t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    std::ostringstream out;
+    out << std::put_time(&tm, "%Y-%m-%dT%H-%M-%S");
+    return out.str();
+}
+FilePosition file_position(const json &j) {
+    return {j.value("device", 0ULL), j.value("inode", 0ULL), j.value("offset", 0ULL)};
+}
+json file_position_json(const FilePosition &p) {
+    return {{"device", p.device}, {"inode", p.inode}, {"offset", p.offset}};
+}
+std::vector<Finding> stored_findings(const json &s) {
+    std::vector<Finding> result;
+    const auto values = s.value("local_findings", json::array());
+    if (!values.is_array() || values.size() > 256)
+        throw StateError("spool local findings exceed the safety limit");
+    for (const auto &j : values) {
+        if (!j.is_object())
+            throw StateError("spool local finding is not an object");
+        Finding f;
+        f.title = j.value("title", "");
+        f.severity = j.value("severity", "none");
+        f.confidence = j.value("confidence", "high");
+        f.category = j.value("category", "other");
+        f.evidence = j.value("evidence", std::vector<std::string>{});
+        f.reasoning = j.value("reasoning", "");
+        f.recommendation = j.value("recommendation", std::vector<std::string>{});
+        if (f.title.size() > 512 || f.severity.size() > 16 || f.confidence.size() > 16 ||
+            f.category.size() > 128 || f.reasoning.size() > 4096 || f.evidence.size() > 32 ||
+            f.recommendation.size() > 16)
+            throw StateError("spool local finding exceeds the safety limit");
+        for (const auto &id : f.evidence)
+            if (id.empty() || id.size() > 128 || id.find('\0') != std::string::npos)
+                throw StateError("spool local finding evidence is invalid");
+        for (const auto &recommendation : f.recommendation)
+            if (recommendation.size() > 512 || recommendation.find('\0') != std::string::npos)
+                throw StateError("spool local finding recommendation is invalid");
+        result.push_back(std::move(f));
+    }
+    return result;
+}
+DataQuality stored_quality(const json &s) {
+    DataQuality q;
+    auto j = s.value("data_quality", json::object());
+    if (!j.is_object() || !j.contains("complete") || !j["complete"].is_boolean() ||
+        !j.contains("truncated") || !j["truncated"].is_boolean() || !j.contains("gaps") ||
+        !j["gaps"].is_array())
+        throw StateError("spool data quality is invalid");
+    q.complete = j.value("complete", false);
+    q.gaps = j.value("gaps", std::vector<std::string>{});
+    q.truncated = j.value("truncated", false);
+    if (q.gaps.size() > 128)
+        throw StateError("spool data quality is invalid");
+    for (const auto &gap : q.gaps)
+        if (gap.size() > 512 || gap.find('\0') != std::string::npos)
+            throw StateError("spool data quality gap is invalid");
+    const auto sources = j.value("source_status", json::array());
+    if (!sources.is_array() || sources.size() > 128)
+        throw StateError("spool source status is invalid");
+    for (const auto &item : sources) {
+        if (!item.is_object())
+            throw StateError("spool source status is invalid");
+        SourceStatus source;
+        source.source = item.value("source", "");
+        source.status = item.value("status", "");
+        source.detail = item.value("detail", "");
+        source.records = item.value("records", 0ULL);
+        source.truncated = item.value("truncated", false);
+        if (item.contains("gap") && !item["gap"].is_null())
+            source.gap = item["gap"].get<std::string>();
+        if (source.source.size() > 256 || source.status.size() > 32 ||
+            source.detail.size() > 1024 || (source.gap && source.gap->size() > 512))
+            throw StateError("spool source status is invalid");
+        q.source_status.push_back(std::move(source));
+    }
+    return q;
+}
+std::string redaction_key(const Config &c) {
+    if (c.redaction_level != "strict")
+        return {};
+    auto key_path = c.redaction_hmac_key_file;
+    if (const char *directory = std::getenv("CREDENTIALS_DIRECTORY"); directory && *directory) {
+        const std::filesystem::path runtime_directory(directory);
+        const auto runtime_text = runtime_directory.lexically_normal().string();
+        if (runtime_text.rfind("/run/credentials/", 0) == 0 &&
+            c.redaction_hmac_key_file == std::filesystem::path("/etc/logsentry/redaction.key"))
+            key_path = runtime_directory / "redaction_key";
+    }
+    const auto key = read_private_credential(key_path, "redaction HMAC key");
+    if (key.size() < 32)
+        throw std::runtime_error("strict redaction HMAC key is missing or too short");
+    return key;
+}
+std::string safe_failure_reason(const std::exception &error) {
+    const std::string value = error.what();
+    if (value.find("deadline") != std::string::npos)
+        return "外部模型超过本次运行时限";
+    if (value.find("credential") != std::string::npos)
+        return "外部模型凭据不可用";
+    if (value.find("endpoint") != std::string::npos)
+        return "外部模型端点不可用";
+    return "外部模型不可用，已保留本地发现并等待重试";
+}
+json analyze(const Config &c, const json &summary, const DataQuality &q,
+             const std::vector<Finding> &f,
+             std::optional<std::chrono::steady_clock::time_point> deadline) {
+    // Old pending spools may contain raw fields collected before strict redaction.
+    if (!c.llm.enabled || summary.value("redaction_version", 0) != 2 ||
+        summary.value("redaction_level", "") != "strict" || summary.value("local_only", false)) {
+        const auto reason = !c.llm.enabled ? "LLM 未启用"
+                            : summary.value("local_only", false) ? "本地证据超出模型输入上限"
+                                                                  : "历史摘要未通过当前脱敏要求";
+        auto report = degraded_report(f, q, reason);
+        report["status"] = "complete";
+        report["summary"] = f.empty() ? "本地规则未发现异常，未进行模型分析。"
+                                      : "本地规则发现异常，请复核证据。未进行模型分析。";
+        return report;
+    }
+    auto r = audit_with_llm(c.llm, PromptRegistry(c.prompt_dir), summary, q, f, deadline);
+    r["schema_version"] = 1;
+    r["mode"] = "ai";
+    r["status"] = "complete";
+    r["generated_at"] = utc_now();
+    return r;
+}
+json analyze_and_commit(const Config &c, StateStore &state, const std::string &id,
+                        const json &summary,
+                        std::optional<std::chrono::steady_clock::time_point> deadline) {
+    auto f = stored_findings(summary);
+    auto q = stored_quality(summary);
+    const auto revision = state.next_analysis_revision(id);
+    json report;
+    try {
+        report = analyze(c, summary, q, f, deadline);
+    } catch (const std::exception &e) {
+        report = degraded_report(f, q, safe_failure_reason(e));
+    }
+    report["schema_version"] = 1;
+    report["instance"] = c.instance;
+    report["llm"] = {{"model", c.llm.model}};
+    report["run_id"] = id;
+    report["revision"] = revision;
+    if (!report.contains("generated_at"))
+        report["generated_at"] = utc_now();
+    write_report_pair(c.report_dir, id, report, revision);
+    if (report.value("status", "") == "complete")
+        state.mark_analysis_complete(id, report);
+    else
+        state.mark_analysis_retryable(id, report);
+    try {
+        enqueue_notifications(c, report, id, revision, versioned_report_filename(id, revision));
+    } catch (const std::exception &) {
+        std::cerr << "notification queue unavailable\n";
+    }
+    return report;
+}
+} // namespace
+
+json run_pipeline(const Config &c, bool dry_run, bool force_full, bool incremental) {
+    FileLock lock(c.lock_file, incremental ? c.deadline_seconds : 0);
+    Deadline deadline(c.deadline_seconds);
+    deadline.check("startup");
+    StateStore state(c.state_dir, c.spool_dir);
+    auto collector = state.load_collector();
+    const auto current_day = day();
+    if (collector["pending_run_id"].is_string()) {
+        auto id = collector["pending_run_id"].get<std::string>();
+        // A failed model call must not starve the next day's collection.
+        if ((!force_full && id.substr(0, 10) == current_day) || state.next_analysis_revision(id) == 1) {
+            auto summary = state.read_spool_summary(id);
+            return dry_run ? summary : analyze_and_commit(c, state, id, summary, deadline.end());
+        }
+    }
+    if (!force_full && !incremental) {
+        const auto analysis = state.load_analysis();
+        const auto &completed = analysis.at("runs");
+        if (completed.contains(current_day) &&
+            completed[current_day].value("status", std::string()) == "complete")
+            return completed[current_day];
+    }
+    BoundedAggregator aggregator(4096, c.redaction_level, redaction_key(c));
+    SequenceDetector sequences;
+    DataQuality quality;
+    json positions = force_full ? json::object() : collector.value("sources", json::object());
+    auto sink = [&](Event &&event) {
+        const auto evidence_id = aggregator.consume(event);
+        sequences.consume(event, evidence_id);
+    };
+    if (c.journal_enabled) {
+        JournalPosition old;
+        if (positions.contains("journal")) {
+            old.cursor = positions["journal"].value("cursor", "");
+            old.realtime_usec = positions["journal"].value("realtime_usec", 0ULL);
+        }
+        auto r = stream_journal(old, c.limits, sink, &deadline);
+        quality.add(r.status);
+        positions["journal"] = {{"cursor", r.position.cursor},
+                                {"realtime_usec", r.position.realtime_usec}};
+    }
+    for (const auto &source : c.files)
+        if (source.enabled) {
+            auto old = positions.contains(source.name) ? file_position(positions[source.name])
+                                                       : FilePosition{};
+            auto r = stream_file_with_rotation(source.path, source.name, old, c.limits, sink,
+                                               &deadline);
+            quality.add(r.status);
+            positions[source.name] = file_position_json(r.position);
+        }
+    auto all = std::move(aggregator).finish();
+    if (deadline.expired()) {
+        std::ostringstream detail;
+        detail << "runtime deadline exceeded after log collection";
+        for (const auto &status : quality.source_status)
+            detail << "; " << status.source << " records=" << status.records
+                   << " truncated=" << (status.truncated ? "true" : "false");
+        throw std::runtime_error(detail.str());
+    }
+    auto next_baseline = apply_baseline(all, c.state_dir / "baseline.json");
+    auto findings = detect_local(all);
+    findings.insert(findings.end(), sequences.findings().begin(), sequences.findings().end());
+    if (findings.size() > 256) {
+        const auto rank = [](const std::string &severity) {
+            return severity == "critical" ? 4
+                   : severity == "high" ? 3
+                   : severity == "medium" ? 2
+                   : severity == "low"   ? 1
+                                          : 0;
+        };
+        std::stable_sort(findings.begin(), findings.end(), [&](const Finding &left,
+                                                               const Finding &right) {
+            return rank(left.severity) > rank(right.severity);
+        });
+        findings.resize(256);
+    }
+    std::set<std::string> evidence_ids;
+    for (const auto &f : findings)
+        for (const auto &id : f.evidence)
+            evidence_ids.insert(id);
+    std::uint64_t omitted_templates = 0, omitted_events = 0;
+    // Measure each candidate once, including the JSON array brackets and commas.
+    const auto max_payload = std::min<std::size_t>(72 * 1024, c.llm.max_input_tokens * 3);
+    json candidates = json::array();
+    std::size_t bytes = 2;
+    bool local_only = false;
+    for (bool required : {true, false}) {
+        for (const auto &a : all) {
+            if ((evidence_ids.count(a.template_id) != 0) != required)
+                continue;
+            if (!required && (bytes > max_payload || candidates.size() >= 256)) {
+                ++omitted_templates;
+                omitted_events += a.count;
+                continue;
+            }
+            json candidate = a;
+            auto size = candidate.dump().size();
+            // Reserve space for all 256 cited records under the 16 MiB spool cap.
+            if (required && size > 40 * 1024) {
+                const auto shorten = [](json &field) {
+                    auto &text = field.get_ref<std::string &>();
+                    if (text.size() <= 768)
+                        return;
+                    std::size_t end = 768;
+                    while ((static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
+                        --end;
+                    text.resize(end);
+                    text += "...[TRUNCATED]";
+                };
+                shorten(candidate["normalized_message"]);
+                candidate["samples"] = json::array();
+                for (auto &sample : candidate["sample_evidence"]) {
+                    shorten(sample["text"]);
+                    candidate["samples"].push_back(sample["text"]);
+                }
+                quality.complete = false;
+                quality.truncated = true;
+                size = candidate.dump().size();
+            }
+            bytes += size + (candidates.empty() ? 0 : 1);
+            if (required && bytes > max_payload)
+                local_only = true;
+            if (!required && bytes > max_payload) {
+                ++omitted_templates;
+                omitted_events += a.count;
+                continue;
+            }
+            candidates.push_back(std::move(candidate));
+        }
+    }
+    json summary = {{"schema_version", 1},
+                    {"redaction_version", 2},
+                    {"redaction_level", c.redaction_level},
+                    {"local_only", local_only},
+                    {"aggregates", std::move(candidates)},
+                    {"local_findings", findings},
+                    {"evidence_ids", evidence_ids},
+                    {"data_quality", quality},
+                    {"overflow_events", aggregator.overflow_events()},
+                    {"omitted_templates", omitted_templates},
+                    {"omitted_events", omitted_events}};
+    if (dry_run)
+        return summary;
+    auto id = force_full || incremental ? minute_run_id() : current_day;
+    // The collector lock serializes writers, but two runs may share a second.
+    if (std::filesystem::exists(c.spool_dir / id)) {
+        const auto prefix = minute_run_id();
+        for (unsigned suffix = 1; std::filesystem::exists(c.spool_dir / id); ++suffix)
+            id = prefix + "-" + std::to_string(suffix);
+    }
+    deadline.check("state spool");
+    state.prepare_spool(id, summary);
+    state.commit_collection(positions, id);
+    save_baseline(c.state_dir / "baseline.json", next_baseline);
+    return analyze_and_commit(c, state, id, summary, deadline.end());
+}
+} // namespace logsentry

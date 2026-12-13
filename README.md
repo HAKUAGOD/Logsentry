@@ -1,0 +1,203 @@
+# LogSentry
+
+自动检查 Debian 和 Ubuntu 服务器日志，把可疑活动整理成中文报告。默认只在本机分析系统日志。需要 AI 分析或 Telegram 通知时，再单独开启。
+
+## 一行安装
+
+适用于使用 systemd 的 **Debian 13 和 Ubuntu 22.04 及以上版本**（x86-64）。先确认已安装 Git，当前账号能从 GitHub 拉取本仓库。在没有 `LLM_logsentry` 文件夹的目录执行下面这行。
+
+```bash
+git clone --depth 1 https://github.com/HAKUAGOD/LLM_logsentry.git && sudo sh LLM_logsentry/scripts/quick-install.sh
+```
+
+已用 root 登录时，去掉命令中的 `sudo`。如果已下载并解压源码，在项目目录运行 `sudo sh scripts/quick-install.sh` 即可。安装时需要能访问系统软件源。Ubuntu 如果找不到 `qrencode` 或 `nlohmann-json3-dev`，请确认已启用 `universe` 软件源。
+
+如果提示“系统正在更新”，保持终端打开即可。安装脚本每隔 5 秒重试一次，等系统更新结束后自动继续。也可以按 `Ctrl+C` 取消等待，稍后在项目目录重新运行脚本。无需删除锁文件。
+
+脚本会补齐依赖、编译、自检、开启定时任务，并在首次安装后立即检查一次。报告保存在 `/var/log/logsentry/reports/`，直接打开 `.md` 文件即可阅读。以后每天按服务器时间 **03:30 至 03:40** 开始检查新增日志。
+
+## 按需开启 AI 和通知
+
+只看本地报告可以跳过本节。向导只用于首次开启，密钥输入时不会显示。已有自定义设置请用下方的手动配置方式。
+
+### 1. 开启 AI 分析
+
+```bash
+sudo logsentryctl setup ai
+```
+
+按提示输入三项。
+
+| 输入项 | 怎么填 |
+| --- | --- |
+| 接口地址 | 支持 OpenAI Chat Completions 的 HTTPS 地址。填 `https://api.example.com/v1` 会自动补上 `/chat/completions`，也可填完整地址 |
+| 模型名称 | 填服务商提供的模型 ID |
+| API Key | 粘贴服务商提供的密钥，按回车 |
+
+向导会自动生成脱敏密钥。下次检查时，程序会把经过脱敏的日志摘要和样本发送到所填的 AI 服务。请确认你信任该服务。想立即试用，运行 `sudo logsentryctl run-now`。
+
+### 2. 用 Telegram 接收结果
+
+先启用 AI，再向自己的机器人发送一次 `/start`。运行下面的命令，依次输入**你自己的 Telegram 数字 ID** 和 **Bot Token**。
+
+```bash
+sudo logsentryctl setup telegram
+sudo logsentryctl notify-test
+```
+
+第二条命令会发一条测试消息。收到后，后续 AI 审计结果会发到同一个私聊。通知不会开启远程管理。
+
+## 一个 Telegram Bot 管理多台机器
+
+每台机器都先安装 LogSentry。选一台能访问 Telegram 的服务器当网关，只有它需要 Bot Token。管理命令不依赖 AI，也不用先开启上面的通知功能。已配置通知时会复用现有 Token。
+
+**第一步，在网关上开启管理。** 把 `192.168.1.10` 换成其他机器能访问的网关 IPv4 或域名，把 `123456789` 换成你的 Telegram 数字 ID。允许受管机器连接网关的 TCP 8443 端口。
+
+```bash
+sudo logsentryctl setup gateway 192.168.1.10 123456789
+```
+
+在私密终端运行后，用验证器应用扫描显示的二维码。已安装的网关可运行 `sudo logsentryctl setup qr` 再次显示原密钥的二维码，无需重新初始化。若提示缺少工具，先运行 `sudo apt install qrencode`。二维码只在本机生成，等同于密钥，请勿截图或转发。修改周期时只发送当前六位动态码。
+
+**第二步，每加一台机器，在网关上生成专属接入包。** 例如给北京的服务器取编号 `web01`，名称“北京一号”。
+
+```bash
+sudo logsentryctl setup add web01 北京一号
+```
+
+把生成的 `/root/logsentry-web01.tar` 通过 SSH 安全复制到目标机器。接入包含该机私钥，不要发到聊天里，也不要给多台机器共用。
+
+**第三步，在目标机器上接入。** 如果也想管理网关本机，就为它单独生成接入包并在本机执行。
+
+```bash
+sudo logsentryctl setup join /root/logsentry-web01.tar
+```
+
+私聊机器人发送 `/help`，点「选择机器」，再点机器名就能查状态、检查日志或看报告。看到机器和最近联系时间后即可删除两边的接入包。
+
+| 私聊命令 | 作用 |
+| --- | --- |
+| `/help` | 打开菜单，查看每条命令的用途 |
+| `/servers` 或 `/server web01` | 列出机器和 IP，或直接打开指定机器的操作面板 |
+| `/unlinked` | 只看还没有联系过网关的机器，方便找出填错的编号 |
+| `/status web01` | 查看检查周期、定时检查和 AI 的开关状态 |
+| `/run 北京一号` | 现在检查这台机器的日志，结果会发到当前私聊 |
+| `/result web01` | 看上次的风险等级和摘要，不重新检查 |
+| `/sources web01` | 查看日志路径和采集状态，按编号点「停用」「启用」或「移除」。修改需动态码 |
+| `/addlog web01 /var/log/nginx/access.log` | 添加日志文件，按提示回复动态码 |
+| `/schedule web01 2h` | 改成每两小时检查，按提示回复动态码 |
+| `/groups` | 给全部已启用的机器安排一次日志检查，支持 2 到 50 台，需要动态码。某台失败后，尚未领取的任务会取消 |
+| `/pending` | 看我的哪些操作还在等确认、等机器接收或正在执行 |
+| `/failed` | 查我最近失败或过期的任务，失败时附上查日志的命令 |
+| `/cancel` | 放弃还在等动态码的操作，已提交的任务不受影响 |
+| `/auditlog` | 查最近 10 条机器操作，显示时间、管理员、机器、操作和结果 |
+| `/copy` | 查看当前私聊的复制设置 |
+| `/copy on` 或 `/copy off` | 允许或禁止复制和转发后续管理消息 |
+| `/remove web01` | 从列表移除并撤销接入，机器不用在线，需动态码 |
+| `/uninstall web01` | 卸载指定机器上的 LogSentry，保留配置、密钥和报告 |
+
+默认禁止复制。每位管理员的设置单独保存，重启后保留，历史消息不变。单机自动通知和报告附件另由配置文件中对应的 `notification.channels` 控制。要允许复制，设置 `allow_copy: true`。要恢复保护，设置 `allow_copy: false` 和 `protect_content: true`。
+
+目标可填编号、名称或 IP，例如 `/status 192.168.1.21`。IP 是网关看到的连接地址，多台机器可能共用一个出口。重名或 IP 重复时，请用唯一编号或按钮。操作只接受网关管理员的私聊。任务排队后需要等待机器领取，默认每 15 秒检查一次。
+
+**远程卸载只接受机器编号**。发送 `/uninstall web01`，核对机器人回复的名称、编号和 IP，5 分钟内回复 `卸载 web01 六位动态码`，把最后一项换成当前动态码。确认后无法撤回。机器接收后约 30 秒开始卸载，随后停止检查和通知，无法再通过机器人报告卸载结果。管理网关只能在本机卸载。
+
+### 怎么添加日志文件？
+
+在 `/servers` 选中机器，点「添加日志文件」，直接发送完整路径。核对机器和路径后，5 分钟内回复 6 位动态码。下次检查会读取这个文件。已开启 AI 分析的机器可能向配置的 AI 服务发送日志片段。
+
+点「采集列表」可以核对配置。同一路径只会加一次，不同目录里的同名文件可以分别添加。每个动态码只能用一次，连续修改时请等下一个码。
+
+私聊支持 `/var/log/` 下的 `.log` 文件，以及 `/var/log/syslog`、`/var/log/messages` 和 `/var/log/secure`。路径只用英文字母、数字、斜杠、点、下划线和短横线。文件必须已存在且采集账号可读，目录须由 root 管理且其他账号不可写。链接、隐藏文件和 LogSentry 自身的日志目录不支持远程添加。其他路径请在目标机器上用 `sudo logsentryctl add-log 文件路径`。
+
+### 怎么停用、启用或移除一份日志？
+
+发送 `/sources web01` 或在机器面板点「采集列表」。找到完整路径，点击下方同编号的按钮。比如第 2 条是 `/var/log/nginx/access.log`，点「2 · 停用」就只暂停这份日志的采集。
+
+- **停用**保留路径和设置，之后可点「启用」恢复采集。
+- **移除**只把这条路径从采集列表中去掉，**不会删除原日志文件**。以后要重新采集，请点「添加日志文件」。
+
+每次修改都要核对机器、操作和完整路径，在 5 分钟内回复 6 位动态码。发 `/cancel` 可放弃待确认的操作。完成后点「刷新采集列表」查看最新状态。旧按钮失效时，重新发送 `/sources web01` 即可。
+
+### 编号填错了，怎么从机器列表移除？
+
+生成接入包时，网关就会登记机器。只删接入包，编号还会留在列表里。在私聊发送 `/unlinked`，选中填错的机器，点「移除登记」。也可以直接发送 `/remove web01`。核对编号后，5 分钟内回复 `移除 web01 六位动态码`，把最后一项换成当前动态码。放弃请发 `/cancel`。
+
+如果无法使用机器人，也可以在**生成接入包的网关**上执行下面的命令，把 `web01` 换成要移除的编号。
+
+```bash
+sudo logsentryctl setup remove web01
+```
+
+重新发送 `/servers` 查看新列表。旧接入包会失效，尚未领取的任务会取消，`/auditlog` 保留历史记录。旧聊天消息不会自动更新。移除不会卸载机器上的程序。如需远程卸载，请先完成卸载，再移除编号。
+
+Telegram 的移除记录保存在网关数据库中，机器人没有改写原始登记文件的权限。迁移或恢复网关时请同时保留 `/var/lib/logsentry-gateway/` 中的最新数据库。只恢复旧登记文件会让已移除的接入包重新生效。
+
+向导适用于默认配置，已手动部署的用户请保留原有证书和配置。向导签发的机器及网关证书有效期为 825 天，需在到期前手动更新。
+
+## 审计失败怎么查
+
+先看机器人回复中的机器编号。在**执行审计的那台机器**上运行以下命令。
+
+```bash
+sudo logsentryctl logs
+sudo logsentryctl validate
+```
+
+第一条显示最近 100 条审计和远程任务日志。第二条检查配置。也可以直接复制机器人给出的 `sudo logsentryctl logs 任务编号`，从最近 500 条相关日志里查看这次失败前后的错误。查询超时会自动退出。提示审计锁被占用时，等当前审计完成再试。不要把未脱敏的完整日志发到聊天里。
+
+如果旧版报 `unrecognized option '--expand-environment=no'`，请更新目标机器上的 LogSentry，然后运行 `sudo systemctl try-restart logsentry-control-broker.service`。无需升级系统的 systemd。
+
+旧版没有 `logs` 命令时，用 `sudo journalctl -u logsentry-control-broker -u logsentry-control-agent -u logsentry -n 100 --no-pager`。如果只有通用错误，运行 `sudo logsentryctl run-now` 在本机重新审计一次，查看终端输出。启用 AI 后，重跑可能产生费用。
+
+## 常用操作
+
+| 想做什么 | 命令 |
+| --- | --- |
+| 查看运行状态 | `sudo logsentryctl status` |
+| 立即完整检查并显示报告路径 | `sudo logsentryctl run-now` |
+| 添加一份日志 | `sudo logsentryctl add-log /var/log/nginx/access.log` |
+| 查看检查时间 | `sudo logsentryctl schedule --show` |
+| 改成每两小时检查一次 | `sudo logsentryctl schedule --interval 2h` |
+| 检查配置 | `sudo logsentryctl validate` |
+
+两项定时任务显示“正常”、审计服务显示“待机”，表示正在等待下一次检查。添加文件时，请确保 `logsentry` 用户有读取权限。
+
+## 自定义设置
+
+用 `sudo nano /etc/logsentry/config.yaml` 打开配置。参照[带注释的完整示例](example.config.yaml)，只改需要的部分。保存后运行 `sudo logsentryctl start` 检查配置并启用定时任务。
+
+- `sources` 选择系统日志和文件，`runtime` 限制每次读取量。
+- `llm` 设置接口和模型，`notification` 设置接收人、通知方式和重试次数。
+- `control` 用于管理多台服务器。单机使用无需修改。自定义 AI 提示词放在 `/etc/logsentry/prompts/`。
+
+密钥单独保存在 `/etc/logsentry/`。要更换密钥，用 `sudo nano` 打开对应文件，只保留一行新值。不要把密钥写进配置、命令行或 Git。
+
+| 文件 | 用途 |
+| --- | --- |
+| `llm.key` | AI 服务密钥 |
+| `telegram.token` | Telegram 机器人令牌 |
+| `redaction.key` | 本地脱敏密钥，通常无需改动 |
+
+## 更新和卸载
+
+在原项目目录更新。安装脚本会保留配置、密钥和历史报告。旧版本用户也可查看[升级说明](UPGRADE.md)。
+
+```bash
+git pull --ff-only && sudo sh scripts/quick-install.sh
+```
+
+使用多机管理时，网关和受管机器都要更新。等正在执行的任务结束后，在各机运行以下命令，让运行中的服务加载新版。
+
+```bash
+sudo systemctl try-restart logsentry-control-broker.service logsentry-approvald.service logsentry-gatewayd.service logsentry-control-agent.service
+```
+
+内存较小的机器可用 `sudo JOBS=1 sh scripts/quick-install.sh` 降低编译时的内存占用。
+
+卸载程序但保留配置和报告，运行 `sudo logsentryctl uninstall`。如果还要清除全部数据，请在卸载前先预览范围，确认后再执行第二行。
+
+```bash
+sudo logsentryctl uninstall --purge --dry-run
+sudo logsentryctl uninstall --purge --yes
+```

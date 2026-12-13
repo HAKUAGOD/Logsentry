@@ -1,0 +1,13 @@
+[Unit]
+Description=LogSentry root control broker socket
+
+[Socket]
+ListenStream=/run/logsentry-control/broker.sock
+SocketUser=root
+SocketGroup=logsentry-control
+SocketMode=0660
+DirectoryMode=1770
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

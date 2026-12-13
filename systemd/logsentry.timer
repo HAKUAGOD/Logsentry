@@ -1,0 +1,9 @@
+[Unit]
+Description=Run LogSentry daily
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=logsentry.service
+[Install]
+WantedBy=timers.target

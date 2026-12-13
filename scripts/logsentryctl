@@ -1,0 +1,205 @@
+#!/bin/sh
+set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+hash -r 2>/dev/null || true
+config=/etc/logsentry/config.yaml
+command=${1:-help}
+test "$#" -eq 0 || shift
+
+help_text() {
+  cat <<'EOF'
+LogSentry 管理工具 2.0.0
+用法：logsentryctl <命令> [参数]
+命令：start、add-log、run-now、schedule、status、validate、uninstall、help、version
+EOF
+}
+
+case "$command" in
+  help|-h|--help)
+    cat <<'EOF'
+LogSentry 管理工具 2.1.0
+用法：logsentryctl <命令> [参数]
+命令：setup、start、add-log、run-now、schedule、status、validate、doctor、evidence、notify-test、uninstall、help、version
+首次配置：logsentryctl setup ai 或 logsentryctl setup telegram
+多机管理：logsentryctl setup gateway 网关地址 管理员ID
+添加机器：logsentryctl setup add 机器编号 机器名
+移出列表并撤销接入：logsentryctl setup remove 机器编号
+接入网关：logsentryctl setup join 接入包路径
+显示动态码二维码：logsentryctl setup qr
+查看本机审计日志：logsentryctl logs [任务编号]
+证据查询：logsentryctl evidence RUN_ID EVIDENCE_ID
+EOF
+    ;;
+  version) exec /usr/bin/logsentry version ;;
+  doctor) exec /usr/bin/logsentry doctor "$config" ;;
+  validate) exec /usr/bin/logsentry validate-config "$config" ;;
+  logs)
+    read_journal() {
+      echo '正在读取本机日志，最多等待约 9 秒…' >&2
+      timeout -k 1s 8s journalctl --no-pager "$@" || {
+        status=$?
+        case "$status" in
+          124|137) echo '读取系统日志超时。请检查 systemd-journald 的状态和磁盘负载。' >&2 ;;
+        esac
+        return "$status"
+      }
+    }
+    if test "$#" = 0; then
+      read_journal -n 100 -u logsentry.service -u logsentry-control-broker.service -u logsentry-control-agent.service
+    else
+      test "$#" = 1 && test "${#1}" = 32 || { echo '用法：logsentryctl logs [32 位任务编号]' >&2; exit 2; }
+      case "$1" in *[!0-9a-f]*) echo '任务编号只能包含小写十六进制字符。' >&2; exit 2 ;; esac
+      entries=$(read_journal -n 500 -u logsentry-control-broker.service -u "logsentry-audit-$1.service")
+      printf '%s\n' "$entries" | grep -F -C 4 -- "$1" || {
+        echo '最近 500 条记录中未找到此任务，请确认机器和任务编号。' >&2
+        exit 1
+      }
+    fi
+    ;;
+  setup)
+    case "${1:-}" in
+      gateway|add|remove|join|qr) exec /opt/logsentry/admin/telegram-admin.sh "$@" ;;
+    esac
+    test "$#" = 1 && { test "$1" = ai || test "$1" = telegram; } || {
+      echo '用法：logsentryctl setup ai 或 logsentryctl setup telegram' >&2; exit 2
+    }
+    exec /usr/bin/logsentry setup "$1"
+    ;;
+  start)
+    test "$#" -eq 0 || { echo 'start does not accept arguments' >&2; exit 2; }
+    test "$(id -u)" -eq 0 || { echo "logsentryctl start must run as root: use 'sudo logsentryctl start' or switch with 'su -'" >&2; exit 1; }
+    test -d /run/systemd/system || { echo 'systemd is not running' >&2; exit 1; }
+    for required in chown chmod getent install systemctl journalctl; do
+      command -v "$required" >/dev/null 2>&1 || { echo "required command not found after PATH normalization: $required" >&2; exit 1; }
+    done
+    test -x /usr/bin/logsentry || { echo '/usr/bin/logsentry is missing; run the installer first' >&2; exit 1; }
+    test -f "$config" || { echo "configuration not found: $config" >&2; exit 1; }
+    test ! -L "$config" || { echo "configuration must not be a symlink: $config" >&2; exit 1; }
+    getent group logsentry-config >/dev/null || { echo 'logsentry-config group is missing; run the installer first' >&2; exit 1; }
+    test ! -L /run/logsentry || { echo 'runtime directory must not be a symlink: /run/logsentry' >&2; exit 1; }
+    install -d -o logsentry -g logsentry -m 0750 /run/logsentry
+    chown root:logsentry-config "$config"
+    chmod 0640 "$config"
+    /usr/bin/logsentry validate-config "$config"
+    systemctl enable --now logsentry.timer logsentry-notify.timer
+    echo 'LogSentry started: audit timer and notification timer are active'
+    ;;
+  add-log)
+    test "$#" -ge 1 || { echo 'usage: logsentryctl add-log PATH [SAMPLE_LINES]' >&2; exit 2; }
+    test "$(id -u)" -eq 0 || { echo "logsentryctl add-log must run as root: use 'sudo logsentryctl add-log ...'" >&2; exit 1; }
+    exec /usr/bin/logsentry source add "$config" "$1" "${2:-100}"
+    ;;
+  run-now)
+    test "$#" -eq 0 || { echo 'run-now does not accept arguments' >&2; exit 2; }
+    command -v runuser >/dev/null 2>&1 || {
+      echo 'required command not found: runuser (cannot safely run as logsentry)' >&2
+      exit 1
+    }
+    if test "$(id -u)" -ne 0 && test "$(id -un)" != logsentry; then
+      echo 'logsentryctl run-now must run as root or the logsentry service account' >&2
+      exit 1
+    fi
+    if test "$(id -u)" -eq 0; then
+      test ! -L /run/logsentry || { echo 'runtime directory must not be a symlink: /run/logsentry' >&2; exit 1; }
+      install -d -o logsentry -g logsentry -m 0750 /run/logsentry
+      if ! output=$(runuser -u logsentry -- /usr/bin/logsentry run "$config" --force-full 2>&1); then
+        echo 'run-now failed while running as logsentry' >&2
+        printf '%s\n' "$output"
+        exit 1
+      fi
+    elif ! output=$(/usr/bin/logsentry run "$config" --force-full 2>&1); then
+      echo '失败环节：日志采集、压缩或 LLM 分析'
+      printf '%s\n' "$output"
+      exit 1
+    fi
+    run_id=$(printf '%s\n' "$output" | sed -n 's/.* run_id=\([^ ]*\).*/\1/p' | tail -n1)
+    if test -z "$run_id"; then
+      echo '失败环节：确认本次运行标识'
+      exit 1
+    fi
+    report="/var/log/logsentry/reports/${run_id}.md"
+    if ! test -s "$report"; then
+      echo '失败环节：生成审计报告'
+      echo "未找到报告：$report"
+      exit 1
+    fi
+    printf 'LOGSENTRY_RUN_REPORT=%s\n' "$report"
+    ;;
+  schedule)
+    test "$(id -u)" -eq 0 || { echo "logsentryctl schedule must run as root: use 'sudo logsentryctl schedule ...'" >&2; exit 1; }
+    if test "${1:-}" = --show || test "$#" -eq 0; then
+      if test -L /etc/systemd/system/logsentry.timer.d || test -L /etc/systemd/system/logsentry.timer.d/schedule.conf; then
+        echo 'schedule path must not be a symlink' >&2
+        exit 1
+      elif test -f /etc/systemd/system/logsentry.timer.d/schedule.conf; then
+        interval=$(sed -n 's/^OnUnitActiveSec=//p' /etc/systemd/system/logsentry.timer.d/schedule.conf | tail -n1)
+        printf '执行周期：每 %s\n' "$interval"
+      else
+        printf '执行周期：每天 03:30\n随机延迟：最多 10 分钟\n'
+      fi
+      next=$(systemctl show logsentry.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)
+      test -n "$next" && printf '下次执行：%s\n' "$next"
+      exit 0
+    fi
+    test "${1:-}" = --interval && test "$#" -eq 2 || { echo 'usage: logsentryctl schedule --interval 30m|2h|1d' >&2; exit 2; }
+    case "$2" in
+      [1-9]m|[1-9]h|[1-9]d|[1-9][0-9]*m|[1-9][0-9]*h|[1-9][0-9]*d) ;;
+      *) echo 'invalid interval; use a positive value such as 30m, 2h, or 1d' >&2; exit 2 ;;
+    esac
+    mkdir -p /etc/systemd/system/logsentry.timer.d
+    schedule_dir=/etc/systemd/system/logsentry.timer.d
+    schedule_file=$schedule_dir/schedule.conf
+    test ! -L "$schedule_dir" || { echo 'schedule directory must not be a symlink' >&2; exit 1; }
+    test ! -L "$schedule_file" || { echo 'schedule file must not be a symlink' >&2; exit 1; }
+    test ! -e "$schedule_file" || test -f "$schedule_file" || { echo 'schedule file must be regular' >&2; exit 1; }
+    temp_file=$(mktemp "$schedule_dir/.schedule.conf.XXXXXX")
+    cleanup_schedule() { rm -f -- "$temp_file"; }
+    trap cleanup_schedule EXIT HUP INT TERM
+    printf '[Timer]\nOnUnitActiveSec=%s\n' "$2" > "$temp_file"
+    chown root:root "$temp_file"
+    chmod 0644 "$temp_file"
+    mv -f -- "$temp_file" "$schedule_file"
+    trap - EXIT HUP INT TERM
+    chmod 0644 /etc/systemd/system/logsentry.timer.d/schedule.conf
+    systemctl daemon-reload
+    systemctl restart logsentry.timer
+    echo "schedule updated: $2"
+    ;;
+  status)
+    service_state=$(systemctl is-active logsentry.service 2>/dev/null || true)
+    audit_state=$(systemctl is-active logsentry.timer 2>/dev/null || true)
+    notify_state=$(systemctl is-active logsentry-notify.timer 2>/dev/null || true)
+    test "$service_state" = inactive && service_state=待机
+    test "$audit_state" = active && audit_state=正常 || audit_state=异常
+    test "$notify_state" = active && notify_state=正常 || notify_state=异常
+    printf '审计任务：%s\n通知任务：%s\n当前审计服务：%s\n' "$audit_state" "$notify_state" "$service_state"
+    ;;
+  evidence)
+    test "$#" -ge 1 || { echo 'usage: logsentryctl evidence [RUN_ID] EVIDENCE_ID [--json]' >&2; exit 2; }
+    if test "$#" -eq 1; then
+      exec /usr/bin/logsentry evidence "$config" "$1"
+    elif test "$#" -eq 2 && test "$2" = --json; then
+      exec /usr/bin/logsentry evidence "$config" "$1" --json
+    elif test "$#" -eq 2; then
+      exec /usr/bin/logsentry evidence "$config" "$1" "$2"
+    elif test "$#" -eq 3 && test "$3" = --json; then
+      exec /usr/bin/logsentry evidence "$config" "$1" "$2" --json
+    fi
+    echo 'usage: logsentryctl evidence [RUN_ID] EVIDENCE_ID [--json]' >&2
+    exit 2
+    ;;
+  notify-test)
+    test "$#" -le 1 || { echo 'usage: logsentryctl notify-test [CHANNEL_ID]' >&2; exit 2; }
+    test "$(id -u)" -eq 0 || { echo "logsentryctl notify-test must run as root" >&2; exit 1; }
+    command -v runuser >/dev/null 2>&1 || { echo 'required command not found: runuser' >&2; exit 1; }
+    if test "$#" -eq 1; then
+      exec runuser -u logsentry -- /usr/bin/logsentry notify test "$config" "$1"
+    fi
+    exec runuser -u logsentry -- /usr/bin/logsentry notify test "$config"
+    ;;
+  uninstall)
+    exec /opt/logsentry/admin/uninstall.sh "$@"
+    ;;
+  *) echo "unknown command: $command" >&2; help_text >&2; exit 2 ;;
+esac

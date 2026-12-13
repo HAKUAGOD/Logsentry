@@ -1,0 +1,46 @@
+[Unit]
+Description=LogSentry Telegram notification drain
+After=network-online.target logsentry.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=logsentry
+Group=logsentry
+ExecStart=/usr/bin/logsentry notify drain /etc/logsentry/config.yaml
+LoadCredential=telegram_token:/etc/logsentry/telegram.token
+Nice=10
+MemoryMax=128M
+CPUQuota=20%
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+RestrictRealtime=yes
+LimitCORE=0
+TasksMax=128
+UMask=0027
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/logsentry /var/log/logsentry /run/logsentry
+RuntimeDirectory=logsentry
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

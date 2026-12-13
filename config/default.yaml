@@ -1,0 +1,89 @@
+schema_version: 1
+instance: default
+paths:
+  state_dir: /var/lib/logsentry
+  spool_dir: /var/lib/logsentry/spool
+  report_dir: /var/log/logsentry/reports
+  lock_file: /run/logsentry/lock
+  prompt_dir: /etc/logsentry/prompts
+sources:
+  journal: {enabled: true}
+  files: []
+runtime:
+  deadline_seconds: 300
+  max_lines: 5000
+  max_bytes: 8388608
+  max_line_bytes: 65536
+  max_input_tokens: 24000
+  max_output_tokens: 4000
+redaction:
+  level: basic
+  hmac_key_file: ""
+llm:
+  enabled: false
+  endpoint: ""
+  model: ""
+  credential_file: ""
+  timeout_seconds: 30
+  max_attempts: 2
+  max_response_bytes: 1048576
+notification:
+  enabled: false
+  administrators: []
+  channels:
+    - id: telegram-security
+      type: telegram
+      enabled: false
+      policy: every_llm_result
+      chat_id: ""
+      token_file: ""
+      audible_threshold: medium
+      notify_degraded: true
+      allow_copy: false
+      timeout_seconds: 10
+  retry:
+    max_attempts: 10
+    max_age_hours: 48
+control:
+  gateway:
+    data_dir: /var/lib/logsentry-gateway
+    bot_token_file: /etc/logsentry/telegram.token
+    approval_socket: /run/logsentry-control/approval.sock
+    server_registry: /etc/logsentry/server-registry.json
+    listen_socket: /run/logsentry-gateway/http.sock
+    listen_host: 0.0.0.0
+    listen_port: 8443
+    tls_certificate: /etc/logsentry/tls/gateway.crt
+    tls_private_key: /etc/logsentry/tls/gateway.key
+    tls_client_ca: /etc/logsentry/tls/node-ca.pem
+    controller_public_key: /etc/logsentry/keys/controller.pub
+    public_name: LogSentry Control
+    administrators: []
+    telegram_poll_seconds: 20
+    allow_raw_telegram: false
+  approval:
+    socket: /run/logsentry-control/approval.sock
+    signing_private_key: /etc/logsentry/keys/controller.key
+    signing_public_key: /etc/logsentry/keys/controller.pub
+    totp_secret_file: /etc/logsentry/keys/admin.totp
+    replay_database: /var/lib/logsentry-approval/approval.sqlite3
+  agent:
+    server_id: managed-node-01
+    gateway_url: https://gateway.example.invalid:8443
+    broker_socket: /run/logsentry-control/broker.sock
+    controller_public_key: /etc/logsentry/keys/controller.pub
+    node_public_key: /etc/logsentry/keys/node.pub
+    tls_ca: /etc/logsentry/tls/gateway-ca.pem
+    tls_certificate: /etc/logsentry/tls/node.crt
+    tls_private_key: /etc/logsentry/tls/node.key
+    poll_seconds: 15
+    heartbeat_seconds: 60
+  broker:
+    server_id: managed-node-01
+    controller_public_key: /etc/logsentry/keys/controller.pub
+    node_public_key: /etc/logsentry/keys/node.pub
+    node_private_key: /etc/logsentry/keys/node.key
+    replay_database: /var/lib/logsentry-control/broker-replay.sqlite3
+    logsentry_config: /etc/logsentry/config.yaml
+    logsentry_bin: /usr/bin/logsentry
+    socket: /run/logsentry-control/broker.sock

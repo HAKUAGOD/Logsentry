@@ -1,0 +1,38 @@
+[Unit]
+Description=LogSentry offline root control broker
+Requires=logsentry-control-broker.socket
+After=logsentry-control-broker.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+SupplementaryGroups=logsentry-config
+ExecStart=/usr/bin/logsentry-control-broker /etc/logsentry/config.yaml
+Restart=on-failure
+RestartSec=5s
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=128M
+CPUQuota=20%
+TasksMax=64
+LimitCORE=0
+UMask=0077
+ReadWritePaths=/var/lib/logsentry-control /run/logsentry-control /etc/logsentry /etc/systemd/system/logsentry.timer.d
+
+[Install]
+WantedBy=multi-user.target

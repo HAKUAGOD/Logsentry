@@ -1,0 +1,15 @@
+schema_version: 1
+instance: source-add-test
+paths:
+  state_dir: /tmp/logsentry-v2-source-test/state
+  spool_dir: /tmp/logsentry-v2-source-test/state/spool
+  report_dir: /tmp/logsentry-v2-source-test/reports
+  lock_file: /tmp/logsentry-v2-source-test/lock
+  prompt_dir: /root/logsentry-cpp-work/prompts
+sources:
+  journal: {enabled: false}
+  files: []
+runtime: {deadline_seconds: 30, max_lines: 1000, max_bytes: 1048576, max_input_tokens: 1000, max_output_tokens: 500}
+redaction: {level: basic}
+llm: {enabled: false, endpoint: "", model: "", credential_file: "", max_attempts: 2}
+notification: {enabled: false, threshold: medium}

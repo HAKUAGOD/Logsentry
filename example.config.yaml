@@ -1,0 +1,201 @@
+# LogSentry 完整配置示例（Debian 13）
+# 复制到 /etc/logsentry/config.yaml 后按需修改。
+# YAML 使用空格缩进，不能使用 Tab；所有密钥都不要提交到 Git。
+
+# 配置格式版本。目前只能是 1。
+schema_version: 1
+
+# 本机实例名称，会显示在报告和 Telegram 通知中；长度 1～160 个字符。
+instance: production-server-01
+
+# 程序使用的系统路径。通常保持默认值。
+paths:
+  # 采集游标、分析状态、通知队列和基线数据目录。
+  state_dir: /var/lib/logsentry
+  # LLM 失败时保留、供下次重试的脱敏数据目录。
+  spool_dir: /var/lib/logsentry/spool
+  # JSON 和 Markdown 审计报告目录。
+  report_dir: /var/log/logsentry/reports
+  # 防止定时任务和手工任务同时运行的进程锁。
+  lock_file: /run/logsentry/lock
+  # 可编辑 Prompt 的安装目录。
+  prompt_dir: /etc/logsentry/prompts
+
+# 日志来源。可以只保留实际存在且需要审计的来源。
+sources:
+  # systemd journal 增量采集。
+  journal:
+    # true 启用；false 完全不读取 journal。
+    enabled: true
+
+  # 普通逐行文本日志。可添加任意多个条目，也可以写成 files: []。
+  files:
+    # 来源唯一名称；投入使用后不要随意修改，否则会建立新的采集游标。
+    - name: sshd
+      # 要读取的日志绝对路径。
+      path: /var/log/auth.log
+      # false 可暂时停用，同时保留配置和历史游标。
+      enabled: true
+      # 添加来源时用于识别日志格式的样本行数；默认 100。
+      sample_lines: 100
+
+    # 额外来源示例；没有该文件时请删除或设置 enabled: false。
+    - name: nginx-access
+      path: /var/log/nginx/access.log
+      enabled: false
+      sample_lines: 100
+
+    # 也支持只写路径的简写；name 使用文件名，其他选项使用默认值。
+    # - /var/log/myapp/app.log
+
+# 单次审计的资源边界。
+runtime:
+  # 一次审计允许使用的总时间，单位为秒；必须大于 0。
+  deadline_seconds: 300
+  # 每个来源单次最多读取的日志行数。
+  max_lines: 5000
+  # 每个来源单次最多读取的总字节数；这里是 16 MiB。
+  max_bytes: 8388608
+  # 单行日志允许的最大字节数；超长行会被限制。
+  max_line_bytes: 65536
+  # 发送给 LLM 的近似输入 token 上限。
+  max_input_tokens: 24000
+  # 要求 LLM 返回的最大 token 数。
+  max_output_tokens: 4000
+  # 旧版兼容字段；当前响应限制使用 llm.max_response_bytes。
+  # max_response_bytes: 1048576
+
+# 日志发送给外部 LLM 前的脱敏策略。
+redaction:
+  # 可选 off、basic、strict；生产环境建议 basic 或 strict。
+  level: basic
+  # strict 模式必须使用 root-owned 私有文件中的稳定 HMAC 密钥。
+  hmac_key_file: ""
+  # strict 模式示例：取消注释并创建 root:root 0400 或 root:logsentry 0440 文件。
+  # hmac_key_file: /etc/logsentry/redaction.key
+
+# OpenAI Chat Completions 兼容 LLM。
+llm:
+  # 填好下面三项后改为 true；false 时只生成本地降级报告。
+  enabled: false
+  # 必须是完整 HTTPS Chat Completions 地址。
+  endpoint: https://api.example.com/v1/chat/completions
+  # 服务端实际支持的模型 ID。
+  model: your-model-id
+  # API 密钥只能放在 root-owned 私有凭据文件中，禁止写入 YAML。
+  credential_file: /etc/logsentry/llm.key
+  # 单次 HTTP 请求超时秒数。
+  timeout_seconds: 30
+  # 请求尝试次数，只能是 1 或 2。
+  max_attempts: 2
+  # 接受的最大 HTTP 响应体；这里是 1 MiB。
+  max_response_bytes: 1048576
+
+# Telegram 单向通知和可选 Webhook。远程管理控制面当前不启用。
+notification:
+  # 通知总开关；使用 Telegram 报告时设为 true。
+  enabled: false
+
+  # 兼容字段：当前仅用于记录预留管理员 ID，不会启用远程管理。
+  administrators:
+    - 123456789
+
+  # 通知通道列表，可配置多个且 id 必须唯一。
+  channels:
+    - id: tg-daily-security
+      # 支持 telegram 或 webhook。
+      type: telegram
+      # 启用该 Telegram 通道。
+      enabled: false
+      # every_llm_result 发送全部 LLM 结果；risk_threshold 只发送达到阈值的结果。
+      policy: every_llm_result
+      # 私聊数字 ID。配置 administrators 后，这里必须是其中一个管理员 ID。
+      chat_id: "123456789"
+      # Token 只能放在 root-owned 私有凭据文件中，禁止写入 YAML。
+      token_file: /etc/logsentry/telegram.token
+      # 可选：Telegram Forum Topic 的正整数 ID；普通私聊不要配置。
+      # message_thread_id: 42
+      # none、low、medium、high、critical；低于此级别的消息静默发送。
+      audible_threshold: medium
+      # LLM 失败时是否仍发送 degraded 报告。
+      notify_degraded: true
+      # true 允许复制和转发；false 启用 Telegram 内容保护。
+      allow_copy: false
+      # 可选：直接控制 Telegram protect_content；未写时由 allow_copy 反向决定。
+      # protect_content: true
+      # Telegram 单次请求超时秒数。
+      timeout_seconds: 10
+
+    # 可选 Webhook 示例。需要时取消下面各行注释。
+    # - id: security-webhook
+    #   type: webhook
+    #   enabled: true
+    #   policy: risk_threshold
+    #   endpoint: https://hooks.example.com/logsentry
+    #   # url 是 endpoint 的兼容别名，二者只写一个。
+    #   # url: https://hooks.example.com/logsentry
+    #   audible_threshold: high
+    #   notify_degraded: true
+    #   timeout_seconds: 10
+
+  # 持久化通知队列的重试策略。
+  retry:
+    # 单个事件最多尝试次数，允许 1～100。
+    max_attempts: 10
+    # 超过此小时数的未发送事件标记为 dead。
+    max_age_hours: 48
+
+  # 以下是旧版单 Webhook 的兼容字段，新配置通常不要使用：
+  # endpoint: https://hooks.example.com/logsentry
+  # threshold: medium
+  # timeout_seconds: 10
+  # max_response_bytes: 65536
+
+# 可选托管控制面。四个守护进程仍使用这一份 config.yaml；未启动对应
+# systemd 服务时，这些占位值不会影响本机审计和单向通知。
+control:
+  gateway:
+    data_dir: /var/lib/logsentry-gateway
+    bot_token_file: /etc/logsentry/telegram.token
+    approval_socket: /run/logsentry-control/approval.sock
+    server_registry: /etc/logsentry/server-registry.json
+    listen_socket: /run/logsentry-gateway/http.sock
+    listen_host: 0.0.0.0
+    listen_port: 8443
+    tls_certificate: /etc/logsentry/tls/gateway.crt
+    tls_private_key: /etc/logsentry/tls/gateway.key
+    tls_client_ca: /etc/logsentry/tls/node-ca.pem
+    controller_public_key: /etc/logsentry/keys/controller.pub
+    public_name: LogSentry Control
+    administrators: [123456789]
+    telegram_poll_seconds: 20
+    allow_raw_telegram: false
+
+  approval:
+    socket: /run/logsentry-control/approval.sock
+    signing_private_key: /etc/logsentry/keys/controller.key
+    signing_public_key: /etc/logsentry/keys/controller.pub
+    totp_secret_file: /etc/logsentry/keys/admin.totp
+    replay_database: /var/lib/logsentry-approval/approval.sqlite3
+
+  agent:
+    server_id: managed-node-01
+    gateway_url: https://gateway.example.invalid:8443
+    broker_socket: /run/logsentry-control/broker.sock
+    controller_public_key: /etc/logsentry/keys/controller.pub
+    node_public_key: /etc/logsentry/keys/node.pub
+    tls_ca: /etc/logsentry/tls/gateway-ca.pem
+    tls_certificate: /etc/logsentry/tls/node.crt
+    tls_private_key: /etc/logsentry/tls/node.key
+    poll_seconds: 15
+    heartbeat_seconds: 60
+
+  broker:
+    server_id: managed-node-01
+    controller_public_key: /etc/logsentry/keys/controller.pub
+    node_public_key: /etc/logsentry/keys/node.pub
+    node_private_key: /etc/logsentry/keys/node.key
+    replay_database: /var/lib/logsentry-control/broker-replay.sqlite3
+    logsentry_config: /etc/logsentry/config.yaml
+    logsentry_bin: /usr/bin/logsentry
+    socket: /run/logsentry-control/broker.sock
