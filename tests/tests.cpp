@@ -394,6 +394,19 @@ int main() {
             auto sources = logsentry::control::make_command(
                 "node-1", "sources", logsentry::json::object(), "123", "none");
             CHECK(!rejected_command(sources));
+            auto update = logsentry::control::make_command("node-1", "update",
+                {{"commit", std::string(40, 'a')}, {"node_key_id", "0123456789abcdef"}}, "123", "totp");
+            CHECK(!rejected_command(update));
+            update.parent_id = "batch";
+            CHECK(!rejected_command(update));
+            update.approval_level = "none";
+            CHECK(rejected_command(update));
+            update.approval_level = "totp";
+            update.args["url"] = "https://example.invalid/";
+            CHECK(rejected_command(update));
+            update.args.erase("url");
+            update.args["commit"] = "short";
+            CHECK(rejected_command(update));
             sources.args["page"] = 0u;
             CHECK(rejected_command(sources));
             sources.args["page"] = 32u;

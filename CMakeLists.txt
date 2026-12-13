@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(logsentry VERSION 2.1.0 LANGUAGES CXX)
+project(logsentry VERSION 2.2.0 LANGUAGES CXX)
+set(LOGSENTRY_BUILD_ID "local" CACHE STRING "Source commit")
 find_package(yaml-cpp REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -41,6 +42,8 @@ add_library(logsentry_core
     src/control_daemons.cpp
 )
 target_include_directories(logsentry_core PUBLIC include)
+set_property(SOURCE src/main.cpp src/control_daemons.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    LOGSENTRY_VERSION="${PROJECT_VERSION}" LOGSENTRY_BUILD_ID="${LOGSENTRY_BUILD_ID}")
 target_link_libraries(logsentry_core PUBLIC yaml-cpp ZLIB::ZLIB CURL::libcurl OpenSSL::Crypto OpenSSL::SSL PkgConfig::SYSTEMD PkgConfig::RE2 ${LOGSENTRY_SQLITE_LIB})
 target_compile_options(logsentry_core PRIVATE -Wall -Wextra -Wpedantic -Wformat=2 -fstack-protector-strong)
 target_compile_definitions(logsentry_core PRIVATE $<$<CONFIG:Release>:_FORTIFY_SOURCE=2>)
@@ -87,6 +90,9 @@ if(BUILD_TESTING)
     target_link_options(logsentry_tests PRIVATE -pie -Wl,-z,relro,-z,now)
   endif()
   add_test(NAME logsentry_tests COMMAND logsentry_tests)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/usr/bin/python3")
+    add_test(NAME update_tests COMMAND /usr/bin/python3 -I -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/update_test.py)
+  endif()
 endif()
 
 install(TARGETS logsentry logsentry-control logsentry-gatewayd logsentry-approvald

@@ -321,7 +321,12 @@ bool remote_log_path(const std::string &path) {
 }
 
 void validate_action_args(const Command &command) {
-    if (command.action == "remove") {
+    if (command.action == "update") {
+        if (command.approval_level != "totp" || command.args.size() != 2 ||
+            !is_hex(command.args.value("commit", ""), 40) ||
+            !is_hex(command.args.value("node_key_id", ""), 16))
+            throw std::runtime_error("update requires an approved package, node identity and TOTP");
+    } else if (command.action == "remove") {
         if (command.approval_level != "totp" || !command.parent_id.empty() ||
             command.args.size() != 1 || !is_hex(command.args.value("fingerprint", ""), 64))
             throw std::runtime_error("removal requires one certificate and TOTP");
@@ -584,7 +589,7 @@ void validate_command_shape(const Command &command, const std::string &expected_
     if (command.server_id != expected_server || command.signature.empty())
         throw std::runtime_error("control command target or signature is invalid");
     const std::set<std::string> actions{"status", "run_now", "latest", "uninstall", "evidence", "notification_test",
-                                       "schedule", "config_patch", "remove", "addlog", "sources"};
+                                       "schedule", "config_patch", "remove", "addlog", "sources", "update"};
     if (!actions.count(command.action) && !is_log_edit(command.action))
         throw std::runtime_error("control action is not allowlisted");
     if (command.key_id != key_id(controller_key) ||
@@ -613,7 +618,7 @@ void validate_unsigned_command_shape(const Command &command) {
     if (command.approval_level != "none" && command.approval_level != "totp")
         throw std::runtime_error("unsigned control approval level is invalid");
     const std::set<std::string> actions{"status", "run_now", "latest", "uninstall", "evidence", "notification_test",
-                                       "schedule", "config_patch", "remove", "addlog", "sources"};
+                                       "schedule", "config_patch", "remove", "addlog", "sources", "update"};
     if (!actions.count(command.action) && !is_log_edit(command.action))
         throw std::runtime_error("unsigned control action is not allowlisted");
     validate_action_args(command);

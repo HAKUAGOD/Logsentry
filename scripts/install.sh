@@ -77,7 +77,7 @@ for control_binary in logsentry-control logsentry-gatewayd logsentry-approvald \
   install -o root -g root -m 0755 "$build_path/$control_binary" "/usr/bin/$control_binary"
 done
 install -o root -g root -m 0755 "$root/scripts/logsentryctl" /usr/bin/logsentryctl
-test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry 2.1.0" || {
+test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry 2.2.0" || {
   echo 'installed binary version mismatch; rebuild from the current source tree' >&2
   exit 1
 }
@@ -220,6 +220,7 @@ install -m 0644 "$root/systemd/logsentry-control.tmpfiles" /etc/tmpfiles.d/logse
 install -d -o root -g root -m 0755 /opt/logsentry/admin
 install -m 0755 "$root/scripts/uninstall.sh" /opt/logsentry/admin/uninstall.sh
 install -m 0755 "$root/scripts/telegram-admin.sh" /opt/logsentry/admin/telegram-admin.sh
+install -m 0755 "$root/scripts/update-node.py" /opt/logsentry/admin/update-node.py
 systemctl daemon-reload
 systemd-tmpfiles --create /etc/tmpfiles.d/logsentry-control.conf
 systemctl enable logsentry.timer

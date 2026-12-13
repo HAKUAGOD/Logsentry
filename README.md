@@ -7,7 +7,7 @@
 适用于使用 systemd 的 **Debian 13 和 Ubuntu 22.04 及以上版本**（x86-64）。
 
 ```bash
-git clone --depth 1 https://github.com/HAKUAGOD/LLM_logsentry.git && sudo sh LLM_logsentry/scripts/quick-install.sh
+git clone --depth 1 https://github.com/HAKUAGOD/Logsentry.git && sudo sh Logsentry/scripts/quick-install.sh
 ```
 
 已用 root 登录时，去掉命令中的 `sudo`。如果已下载并解压源码，在项目目录运行 `sudo sh scripts/quick-install.sh` 即可。安装时需要能访问系统软件源。Ubuntu 如果找不到 `qrencode` 或 `nlohmann-json3-dev`，请确认已启用 `universe` 软件源。
@@ -79,6 +79,9 @@ sudo logsentryctl setup join /root/logsentry-web01.tar
 | --- | --- |
 | `/help` | 打开菜单，查看每条命令的用途 |
 | `/servers` 或 `/server web01` | 列出机器和 IP，或直接打开指定机器的操作面板 |
+| `/versions` | 看每台机器最近上报的版本、提交号和时间，点按钮选择更新目标 |
+| `/update web01` | 确认更新一台机器，需动态码 |
+| `/update_all` | 一次确认更新所有符合条件的机器，需动态码 |
 | `/unlinked` | 只看还没有联系过网关的机器，方便找出填错的编号 |
 | `/status web01` | 查看检查周期、定时检查和 AI 的开关状态 |
 | `/run 北京一号` | 现在检查这台机器的日志，结果会发到当前私聊 |
@@ -180,6 +183,20 @@ sudo logsentryctl validate
 | `redaction.key` | 本地脱敏密钥，通常无需改动 |
 
 ## 更新和卸载
+
+### 在 Telegram 更新
+
+在私聊发送 `/versions`，点「更新 web01」或「更新全部」。核对机器编号和目标提交，5 分钟内回复一个新的 6 位动态码。尚未确认时可发 `/cancel`。已是目标版本、从未接入或还没上报版本的机器会跳过。一次最多更新 50 台。离线机器如果在任务过期前没能领取，重新上线后再更新即可。
+
+目标版本来自 [公开仓库的 main 分支](https://github.com/HAKUAGOD/Logsentry/tree/main)，不需要 GitHub 密钥。网关和受管机器需要能访问 GitHub API，受管机器还要能访问 `codeload.github.com`。每台机器会再次核对提交号。如果确认期间公开版又有新提交，请重新发起更新。
+
+更新会在后台编译和自检，通过后替换程序和管理脚本并短暂重启正在运行的管理服务。配置、密钥、检查周期和历史数据会保留。系统服务定义、依赖或配置格式发生变化的大版本请按升级说明手动安装。
+
+用 `/pending` 查进度。机器人收到新版心跳后才会通知完成。更新失败时可在对应机器运行 `sudo journalctl -u logsentry-update.service -n 50 --no-pager` 查看原因。
+
+### 第一次升级到支持远程更新的版本
+
+2.2.0 之前的版本无法接收更新任务。第一次请手动更新网关和各受管机器，之后就可以使用上面的按钮。网关如果只负责管理、自己没有以受管机器身份接入，仍需手动更新网关本身。
 
 在原项目目录更新。安装脚本会保留配置、密钥和历史报告。旧版本用户也可查看[升级说明](UPGRADE.md)。
 

@@ -467,7 +467,7 @@ int main(int argc, char **argv) {
         }
 #endif
         if (cmd == "version") {
-            std::cout << "logsentry 2.1.0\n";
+            std::cout << "logsentry " LOGSENTRY_VERSION "\n";
             return 0;
         }
         if (cmd == "migrate-config" && argc >= 4) {
@@ -509,7 +509,7 @@ int main(int argc, char **argv) {
         if (cmd == "doctor" && argc >= 3) {
             const auto config = logsentry::load_config(argv[2]);
             logsentry::json result{{"status", "ok"},
-                                   {"version", "2.1.0"},
+                                   {"version", LOGSENTRY_VERSION},
                                    {"config", argv[2]},
                                    {"state_dir", config.state_dir.string()},
                                    {"report_dir", config.report_dir.string()},

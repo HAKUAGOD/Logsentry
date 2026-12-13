@@ -41,7 +41,7 @@ run_apt() {
 }
 
 missing=
-for pkg in ca-certificates openssl qrencode build-essential cmake pkg-config libssl-dev libsystemd-dev \
+for pkg in ca-certificates python3 openssl qrencode build-essential cmake pkg-config libssl-dev libsystemd-dev \
            libcurl4-openssl-dev nlohmann-json3-dev zlib1g-dev libyaml-cpp-dev libsqlite3-dev libre2-dev; do
   if test "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" != installed; then
     missing="$missing $pkg"
@@ -55,6 +55,10 @@ fi
 
 mkdir "$work/src"
 cd "$(dirname "$0")/.."
+revision=local
+if test -d .git && command -v git >/dev/null && git diff --quiet HEAD --; then
+  revision=$(git rev-parse HEAD)
+fi
 cp -R CMakeLists.txt src include scripts prompts config systemd tests "$work/src/"
 
 echo '正在编译并自检，请稍候…'
@@ -65,7 +69,7 @@ chgrp "$builder" .
 chmod 0710 .
 chmod -R a+rX,go-w src
 install -d -m 0700 -o "$builder" build
-runuser -u "$builder" -- cmake -S src -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
+runuser -u "$builder" -- cmake -S src -B build -DLOGSENTRY_BUILD_ID="$revision" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
 runuser -u "$builder" -- cmake --build build -j "${JOBS:-2}"
 runuser -u "$builder" -- ctest --test-dir build --output-on-failure
 
