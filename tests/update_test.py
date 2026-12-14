@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,25 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTest(unittest.TestCase):
+    def test_api_timeout_uses_main_archive_revision(self):
+        for sha in ("a" * 40, "", "z" * 40):
+            blob = io.BytesIO()
+            with tarfile.open(fileobj=blob, mode="w:gz", pax_headers={"comment": sha}) as archive:
+                archive.addfile(tarfile.TarInfo("Logsentry-main/"))
+            with patch.object(updater, "download", side_effect=[TimeoutError(), blob.getvalue()]) as fetch:
+                if sha == "a" * 40:
+                    self.assertEqual(updater.latest(), sha)
+                else:
+                    with self.assertRaises(ValueError):
+                        updater.latest()
+                self.assertEqual(fetch.call_args.args[0],
+                                 "https://codeload.github.com/HAKUAGOD/Logsentry/tar.gz/refs/heads/main")
+
+    def test_wrong_branch_is_rejected(self):
+        with patch.object(updater, "download", return_value=b'{"ref":"refs/tags/main"}'):
+            with self.assertRaises(ValueError):
+                updater.latest()
+
     def test_changed_revision_stops_before_download(self):
         with patch.object(updater, "latest", return_value="a" * 40), patch.object(updater, "download") as fetch:
             with self.assertRaises(ValueError):

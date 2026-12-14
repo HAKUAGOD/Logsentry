@@ -188,7 +188,11 @@ sudo logsentryctl validate
 
 只检查一份日志，例如 `sudo logsentryctl run-now deep access.log`。最后一个参数是配置里的来源名，默认是文件名。用 `journal` 指定系统日志，省略来源就检查全部已启用的日志。省略模式会读取配置中的 `analysis_mode`，旧配置默认用 `balanced`。Telegram 私聊可发 `/run web01 fast` 或 `/run web01 deep`，指定 deep 需动态码。
 
-未启用 AI 时只运行本地规则。deep 仍受日志保留时间、每次读取行数、字节数和运行时限约束。大日志请检查报告中的数据缺口和截断提示，再按需调整 `runtime`。中途请求失败会保留已完成的分块，定时任务下次重试时从未完成的块继续。
+未启用 AI 时只运行本地规则。deep 受日志保留时间、每次读取行数、字节数和运行时限约束。大日志请检查报告中的数据缺口和截断提示。
+
+如果 deep 中途停止，消息会显示原因和已完成的块数。再次选择同一台机器、同一日志范围和 deep，验证动态码后就能继续。定时任务下次运行时也会继续。完成前，报告中的风险等级只反映本地规则的结果。
+
+单次模型请求超时，可在目标机的 `/etc/logsentry/config.yaml` 中调大 `llm.timeout_seconds`。整次检查超时，调大 `runtime.deadline_seconds`（最多 3600 秒）。遇到 HTTP 429 请稍后重试。
 
 报告在 `/var/log/logsentry/reports/日期/风险等级/`。日期按 UTC 计算，风险从高到低为 `critical`、`high`、`medium`、`low`、`none`。直接打开 Markdown 文件阅读。旧报告留在原处。
 
@@ -270,6 +274,8 @@ sudo logsentryctl rules import rules.yaml
 更新会在后台编译和自检，通过后替换程序和管理脚本并短暂重启正在运行的管理服务。配置、密钥、检查周期和历史数据会保留。系统服务定义、依赖或配置格式发生变化的大版本请按升级说明手动安装。
 
 用 `/pending` 查进度。机器人收到新版心跳后才会通知完成。更新失败时可在对应机器运行 `sudo journalctl -u logsentry-update.service -n 50 --no-pager` 查看原因。
+
+如果提示「无法确认公开版最新提交」，更新还没开始。请在网关运行 `sudo -u logsentry-gateway /usr/bin/python3 -I /opt/logsentry/admin/update-node.py latest`。正常会输出 40 位提交号。2.4.2 起，GitHub API 超时或限流时会尝试从 GitHub 的 main 源码包读取提交号。旧版网关卡在这一步时，请先按下方步骤手动升级网关。
 
 ### 第一次升级到支持远程更新的版本
 

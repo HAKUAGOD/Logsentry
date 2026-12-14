@@ -605,6 +605,8 @@ int main(int argc, char **argv) {
                           << " analysis=" << result.value("analysis_mode", "fast")
                           << " run_id=" << result.value("run_id", "") << '\n';
             if (!dry && !brief && result.contains("run_id")) {
+                if (result.value("status", "") == "degraded_retryable")
+                    std::cout << result.value("summary", "") << '\n';
                 auto id = result.at("run_id").get<std::string>();
                 auto folder = logsentry::report_folder(id, result.value("risk_level", "none"));
                 std::cout << "report=" << (config.report_dir / folder / (id + ".md")).string() << '\n';

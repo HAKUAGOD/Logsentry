@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Fixed-origin, code-only update. No configuration or state is installed."""
 import io
+import http.client
 import json
 import os
 from pathlib import Path
@@ -21,9 +22,9 @@ PROGRAMS = ("logsentry", "logsentry-control", "logsentry-approvald", "logsentry-
             "logsentry-control-agent", "logsentry-control-broker")
 
 
-def download(url, limit):
+def download(url, limit, timeout=12):
     request = urllib.request.Request(url, headers={"User-Agent": "LogSentry-update"})
-    with urllib.request.urlopen(request, timeout=12) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         if response.url != url:
             raise ValueError("unexpected redirect")
         data = response.read(limit + 1)
@@ -34,7 +35,16 @@ def download(url, limit):
 
 def latest():
     url = f"https://api.github.com/repos/{REPO}/git/ref/heads/main"
-    commit = json.loads(download(url, 16384))["object"]["sha"]
+    try:
+        data = json.loads(download(url, 16384, timeout=6))
+        if data.get("ref") != "refs/heads/main":
+            raise ValueError("unexpected branch")
+        commit = data["object"]["sha"]
+    except (OSError, http.client.HTTPException):
+        # The fixed branch archive remains available when the REST API is rate limited.
+        blob = download(f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/main", 8 << 20, timeout=8)
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as archive:
+            commit = archive.pax_headers.get("comment", "")
     if not re.fullmatch("[a-f0-9]{40}", commit):
         raise ValueError("invalid commit")
     return commit

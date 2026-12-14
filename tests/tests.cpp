@@ -211,6 +211,17 @@ int main() {
             const auto result = logsentry::run_pipeline(retry);
             CHECK(result.at("mode") == "degraded" && result.at("status") == "complete");
             CHECK(state.load_collector().at("pending_run_id").is_null());
+
+            // A manual deep retry must reuse the saved run, even across days.
+            retry.analysis_mode = "deep";
+            retry.job = "manual-deep-test";
+            logsentry::StateStore manual(retry.state_dir, retry.spool_dir, retry.job);
+            const std::string pending = "2000-01-02";
+            manual.prepare_spool(pending, {{"analysis_mode", "deep"}, {"chunks", 2},
+                                           {"data_quality", logsentry::DataQuality{}}});
+            manual.commit_collection(logsentry::json::object(), pending);
+            manual.mark_analysis_retryable(pending, {{"mode", "degraded"}, {"revision", 1}});
+            CHECK(logsentry::run_pipeline(retry, true, true).value("chunks", 0) == 2);
         }
         {
             const auto evidence_log = tmp / "evidence.log";

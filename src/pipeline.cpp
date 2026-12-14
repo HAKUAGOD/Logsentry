@@ -139,6 +139,18 @@ std::string safe_failure_reason(const std::exception &error) {
     const std::string value = error.what();
     if (value.find("deadline") != std::string::npos)
         return "外部模型超过本次运行时限";
+    if (value == "LLM request timed out")
+        return "单次模型请求超时，请检查网络或调大 llm.timeout_seconds";
+    if (value == "LLM input exceeds hard budget")
+        return "模型输入超过上限，请检查 runtime.max_input_tokens";
+    if (value == "LLM request failed status=0")
+        return "连接模型服务失败，请检查网络和 HTTPS 证书";
+    const std::string prefix = "LLM request failed status=";
+    if (value.compare(0, prefix.size(), prefix) == 0 && value.size() == prefix.size() + 3 &&
+        value.find_first_not_of("0123456789", prefix.size()) == std::string::npos)
+        return "模型服务返回 HTTP " + value.substr(prefix.size());
+    if (dynamic_cast<const ValidationError *>(&error))
+        return "模型回复格式或引用不符合要求，重试后仍无法验证";
     if (value.find("credential") != std::string::npos)
         return "外部模型凭据不可用";
     if (value.find("endpoint") != std::string::npos)
@@ -281,7 +293,7 @@ void merge_report(json &out, const json &next) {
     }
 }
 json analyze(const Config &c, const std::string &id, const json &summary, const DataQuality &q,
-             const std::vector<Finding> &f,
+             const std::vector<Finding> &f, unsigned &completed,
              std::optional<std::chrono::steady_clock::time_point> deadline) {
     // Old pending spools may contain raw fields collected before strict redaction.
     if (!c.llm.enabled || summary.value("redaction_version", 0) != 2 ||
@@ -315,6 +327,7 @@ json analyze(const Config &c, const std::string &id, const json &summary, const 
             atomic_write_json(file, part);
         }
         merge_report(r, part.at("report"));
+        ++completed;
     }
     r["schema_version"] = 1;
     r["mode"] = "ai";
@@ -329,10 +342,18 @@ json analyze_and_commit(const Config &c, StateStore &state, const std::string &i
     auto q = stored_quality(summary);
     const auto revision = state.next_analysis_revision(id);
     json report;
+    unsigned completed = 0;
     try {
-        report = analyze(c, id, summary, q, f, deadline);
+        report = analyze(c, id, summary, q, f, completed, deadline);
     } catch (const std::exception &e) {
-        report = degraded_report(f, q, safe_failure_reason(e));
+        auto reason = safe_failure_reason(e);
+        const auto chunks = summary.value("chunks", 0U);
+        if (chunks)
+            reason += "。已完成 " + std::to_string(completed) + "/" + std::to_string(chunks) +
+                      " 块，再次运行相同的 deep 任务可继续";
+        report = degraded_report(f, q, reason);
+        report["summary"] = "模型分析未完成，风险等级仅来自本地规则。" + reason;
+        report["completed_chunks"] = completed;
     }
     report["schema_version"] = 1;
     report["analysis_mode"] = summary.value("analysis_mode", "fast");
@@ -369,7 +390,7 @@ json run_pipeline(const Config &c, bool dry_run, bool force_full, bool increment
     if (collector["pending_run_id"].is_string()) {
         auto id = collector["pending_run_id"].get<std::string>();
         // A failed model call must not starve the next day's collection.
-        if ((!force_full && (id.substr(0, 10) == current_day || c.analysis_mode == "deep")) ||
+        if (c.analysis_mode == "deep" || (!force_full && id.substr(0, 10) == current_day) ||
             state.next_analysis_revision(id) == 1) {
             auto summary = state.read_spool_summary(id);
             if (dry_run)

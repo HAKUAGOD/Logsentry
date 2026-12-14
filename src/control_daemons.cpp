@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -563,10 +564,13 @@ json apply_config_patch(const BrokerSettings &settings, const Command &command) 
 
 // Let systemd select the audit UID. The broker retains neither setuid capabilities
 // nor network access, and the audit runs with its own filesystem restrictions.
-std::string run_auditor(const BrokerSettings &settings, const Command &command) {
+// Maximum configured audit deadline plus key setup, launch and shutdown time.
+constexpr int audit_wait_seconds = 3600 + 60;
+
+std::string run_auditor(const BrokerSettings &settings, const Command &command, unsigned deadline = 0) {
     const bool evidence = command.action == "evidence";
     const bool read_only = evidence || command.action == "latest" || command.action == "addlog";
-    const unsigned timeout = read_only ? 30 : 180;
+    const unsigned timeout = read_only ? 30 : deadline + 15;
     // Older systemd-run lacks --expand-environment. Paths are fixed and IDs exclude '$'.
     std::vector<std::string> args{
         "--quiet", "--wait", "--pipe", "--collect", "--uid=logsentry",
@@ -741,15 +745,20 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
             result.data = {{"journal", config.journal_enabled}, {"files", files}, {"count", config.files.size()}};
         } else if (command.action == "run_now" || command.action == "latest") {
             // Code-only updates from older releases can leave an empty installer placeholder.
+            unsigned deadline = 0;
             if (command.action == "run_now") {
                 const auto config = load_config(settings.logsentry_config);
+                deadline = config.deadline_seconds;
                 const auto &key = config.redaction_hmac_key_file;
                 if (config.redaction_level == "strict" && key == "/etc/logsentry/redaction.key" &&
                     (!fs::exists(key) || (fs::is_regular_file(fs::symlink_status(key)) && !fs::file_size(key))))
                     run_fixed_program("/usr/bin/systemd-run",
                         {"--quiet", "--wait", "--collect", "--", "/usr/bin/logsentryctl", "init-redaction"}, 20);
             }
-            result.data = json::parse(run_auditor(settings, command));
+            result.data = json::parse(run_auditor(settings, command, deadline));
+            if (result.data.value("status", "") == "degraded_retryable" && command.action == "run_now")
+                std::cerr << "task=" << command.command_id << " run_id=" << result.data.value("run_id", "")
+                          << " " << result.data.value("summary", "") << '\n';
         } else if (command.action == "evidence") {
             const auto run_id = command.args.at("run_id").get<std::string>();
             const auto evidence_id = command.args.at("evidence_id").get<std::string>();
@@ -1262,11 +1271,32 @@ std::string certificate_fingerprint(const fs::path &path) {
 }
 
 #ifndef _WIN32
-std::string broker_request(const fs::path &socket, const Command &command) {
+std::string broker_request(const fs::path &socket, const Command &command,
+                           const std::function<void()> &heartbeat = {}) {
     const auto fd = connect_unix(socket);
     try {
         write_line(fd, json(command).dump());
-        const auto response = read_line(fd, command.action == "run_now" ? 190 : 65);
+        if (command.action == "run_now" && heartbeat) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(audit_wait_seconds);
+            pollfd waiter{fd, POLLIN, 0};
+            for (;;) {
+                const int ready = ::poll(&waiter, 1, 60000);
+                if (ready > 0)
+                    break;
+                if (ready < 0 && errno != EINTR)
+                    throw std::runtime_error("cannot wait for audit response");
+                if (std::chrono::steady_clock::now() >= end)
+                    throw std::runtime_error("audit response timeout");
+                if (ready < 0)
+                    continue;
+                try {
+                    heartbeat();
+                } catch (const std::exception &e) {
+                    std::cerr << "audit heartbeat failed: " << e.what() << '\n';
+                }
+            }
+        }
+        const auto response = read_line(fd, 65);
         ::close(fd);
         return response;
     } catch (...) {
@@ -1289,25 +1319,27 @@ int agent_impl(const fs::path &config_path, bool once) {
     auto cleanup = []() { curl_global_cleanup(); };
     try {
         auto last_heartbeat = std::chrono::steady_clock::now() - std::chrono::seconds(config.heartbeat_seconds);
-        bool first = true;
-        do {
-            if (first || std::chrono::steady_clock::now() - last_heartbeat >=
-                              std::chrono::seconds(config.heartbeat_seconds)) {
-                json status = {{"state", "online"}, {"protocol_version", control::protocol_version},
-                               {"version", LOGSENTRY_VERSION}, {"build", LOGSENTRY_BUILD_ID}};
-                std::ifstream progress("/usr/share/logsentry/update-state");
-                std::string task, phase;
-                if (progress >> task >> phase) {
-                    status["update_task"] = task;
-                    status["update_phase"] = phase;
-                }
-                curl_json_request(base + "/v1/agent/heartbeat",
-                                  json{{"server_id", config.server_id}, {"fingerprint", fingerprint},
-                                       {"status", status}}
-                                      .dump(),
-                                  config, 20);
-                last_heartbeat = std::chrono::steady_clock::now();
+        auto heartbeat = [&](const std::string &audit) {
+            json status = {{"state", "online"}, {"protocol_version", control::protocol_version},
+                           {"version", LOGSENTRY_VERSION}, {"build", LOGSENTRY_BUILD_ID}};
+            if (!audit.empty())
+                status["audit_task"] = audit;
+            std::ifstream progress("/usr/share/logsentry/update-state");
+            std::string task, phase;
+            if (progress >> task >> phase) {
+                status["update_task"] = task;
+                status["update_phase"] = phase;
             }
+            curl_json_request(base + "/v1/agent/heartbeat",
+                              json{{"server_id", config.server_id}, {"fingerprint", fingerprint},
+                                   {"status", status}}
+                                  .dump(),
+                              config, 20);
+            last_heartbeat = std::chrono::steady_clock::now();
+        };
+        do {
+            if (std::chrono::steady_clock::now() - last_heartbeat >= std::chrono::seconds(config.heartbeat_seconds))
+                heartbeat("");
             const auto poll = curl_json_request(base + "/v1/agent/poll",
                                                 json{{"server_id", config.server_id},
                                                      {"fingerprint", fingerprint}}
@@ -1318,7 +1350,8 @@ int agent_impl(const fs::path &config_path, bool once) {
             if (!command_value.is_null()) {
                 const auto command = command_value.get<Command>();
                 control::validate_command_shape(command, config.server_id, config.controller_public_key);
-                const auto result_document = json::parse(broker_request(config.broker_socket, command));
+                const auto result_document = json::parse(broker_request(config.broker_socket, command,
+                    [&] { heartbeat(command.command_id); }));
                 if (result_document.value("status", "error") == "error" &&
                     !result_document.contains("signature"))
                     throw std::runtime_error(result_document.value("code", "broker rejected command"));
@@ -1328,7 +1361,6 @@ int agent_impl(const fs::path &config_path, bool once) {
                                   json{{"server_id", config.server_id}, {"fingerprint", fingerprint},
                                        {"result", result}}.dump(), config, 30);
             }
-            first = false;
             if (!once)
                 std::this_thread::sleep_for(std::chrono::seconds(config.poll_seconds));
         } while (!once);
@@ -1521,6 +1553,19 @@ class GatewayStore {
         bind_text(statement, 3, server_id);
         step_done(statement);
         sqlite3_finalize(statement);
+        if (status.contains("audit_task")) {
+            const auto now = unix_now();
+            prepare(statement, "UPDATE commands SET leased_until=?1,expires_at=?1 WHERE command_id=?2 "
+                               "AND server_id=?3 AND state='leased' AND expires_at>?4 AND created_at>?5 "
+                               "AND json_extract(payload,'$.action')='run_now'");
+            sqlite3_bind_int64(statement, 1, now + 240);
+            bind_text(statement, 2, status.value("audit_task", ""));
+            bind_text(statement, 3, server_id);
+            sqlite3_bind_int64(statement, 4, now);
+            sqlite3_bind_int64(statement, 5, now - audit_wait_seconds - 600);
+            step_done(statement);
+            sqlite3_finalize(statement);
+        }
     }
 
     bool find_server(const std::string &server_id, control::GatewayServer &server) {
@@ -1617,14 +1662,9 @@ class GatewayStore {
         const auto command_id = column_text(statement, 0);
         const auto payload = column_text(statement, 1);
         sqlite3_finalize(statement);
-        sqlite3_stmt *lease = nullptr;
-        prepare(lease, "UPDATE commands SET state='leased',leased_until=?1 WHERE command_id=?2");
-        sqlite3_bind_int64(lease, 1, now + 90);
-        bind_text(lease, 2, command_id);
-        step_done(lease);
-        sqlite3_finalize(lease);
+        Command command;
         try {
-            return json::parse(payload).get<Command>();
+            command = json::parse(payload).get<Command>();
         } catch (...) {
             sqlite3_stmt *failed = nullptr;
             prepare(failed, "UPDATE commands SET state='failed',leased_until=0,result=?1 WHERE command_id=?2");
@@ -1634,6 +1674,17 @@ class GatewayStore {
             sqlite3_finalize(failed);
             return std::nullopt;
         }
+        // Extend only the result window after pickup. Signed command expiry stays unchanged.
+        sqlite3_stmt *lease = nullptr;
+        prepare(lease, "UPDATE commands SET state='leased',leased_until=?1,"
+                       "expires_at=CASE WHEN ?3 THEN ?1 ELSE expires_at END WHERE command_id=?2");
+        const bool audit = command.action == "run_now";
+        sqlite3_bind_int64(lease, 1, now + (audit ? 240 : 90));
+        bind_text(lease, 2, command_id);
+        sqlite3_bind_int(lease, 3, audit);
+        step_done(lease);
+        sqlite3_finalize(lease);
+        return command;
     }
 
     bool result(const CommandResult &value, Command &original) {
@@ -2922,7 +2973,9 @@ class GatewayApp {
                 throw std::runtime_error("invalid revision");
             commit.pop_back();
         } catch (...) {
-            send_text(chat_id, "暂时无法从 GitHub 确认公开版最新提交，未安排更新。");
+            send_text(chat_id, "网关无法确认公开版 main 的提交，未安排更新。请在网关运行\n"
+                               "sudo -u logsentry-gateway /usr/bin/python3 -I /opt/logsentry/admin/update-node.py latest\n"
+                               "查看 GitHub 访问错误。");
             return;
         }
         const auto admin = std::to_string(chat_id);

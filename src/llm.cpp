@@ -235,8 +235,11 @@ json LlmClient::complete(const std::string &system, const std::string &user) con
             std::this_thread::sleep_for(delay);
             continue;
         }
-        if (rc == CURLE_ABORTED_BY_CALLBACK)
+        if (rc == CURLE_ABORTED_BY_CALLBACK ||
+            (rc == CURLE_OPERATION_TIMEDOUT && deadline_ && std::chrono::steady_clock::now() >= *deadline_))
             throw LlmError("LLM deadline exceeded");
+        if (rc == CURLE_OPERATION_TIMEDOUT)
+            throw LlmError("LLM request timed out");
         throw LlmError("LLM request failed status=" + std::to_string(status));
     }
     throw LlmError("LLM attempts exhausted");

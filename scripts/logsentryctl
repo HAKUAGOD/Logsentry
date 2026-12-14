@@ -36,7 +36,7 @@ EOF
 case "$command" in
   help|-h|--help)
     cat <<'EOF'
-LogSentry 管理工具 2.4.1
+LogSentry 管理工具 2.4.2
 用法：logsentryctl <命令> [参数]
 命令：setup、start、add-log、run-now、schedule、status、validate、doctor、evidence、notify-test、uninstall、help、version
 首次配置：logsentryctl setup ai 或 logsentryctl setup telegram
