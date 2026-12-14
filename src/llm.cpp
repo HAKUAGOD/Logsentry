@@ -188,10 +188,10 @@ json LlmClient::complete(const std::string &system, const std::string &user) con
         curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
         curl_easy_setopt(c, CURLOPT_POSTFIELDS, payload.c_str());
         curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, payload.size());
+        // Non-streaming models can stay silent until the entire report is ready.
+        // Bound the request by its configured timeout and the remaining audit time.
         curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, request_timeout);
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, std::min<long>(request_timeout, 5000));
-        curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
-        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, std::min<long>(request_timeout / 1000, 10));
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(c, CURLOPT_PROXY, "");
         curl_easy_setopt(c, CURLOPT_NOPROXY, "*");

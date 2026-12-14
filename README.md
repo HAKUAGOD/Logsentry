@@ -192,7 +192,9 @@ sudo logsentryctl validate
 
 如果 deep 中途停止，消息会显示原因和已完成的块数。再次选择同一台机器、同一日志范围和 deep，验证动态码后就能继续。定时任务下次运行时也会继续。完成前，报告中的风险等级只反映本地规则的结果。
 
-单次模型请求超时，可在目标机的 `/etc/logsentry/config.yaml` 中调大 `llm.timeout_seconds`。整次检查超时，调大 `runtime.deadline_seconds`（最多 3600 秒）。遇到 HTTP 429 请稍后重试。
+想确认模型真的完成了分析，可运行 `sudo logsentryctl run-now deep access.log`（把 `access.log` 换成已启用的来源名）。输出同时包含 `status=complete`、`mode=ai` 和 `analysis=deep` 才表示成功。即使模型失败，本地规则也会生成报告。
+
+旧版可能在模型生成回答时提前超时，请先将执行检查的机器升级到 2.4.3 或更高版本。如果仍提示单次请求超时，可在目标机的 `/etc/logsentry/config.yaml` 中将 `llm` 下的 `timeout_seconds` 从 30 调到 120。整次检查超时，调大 `runtime` 下的 `deadline_seconds`（最多 3600 秒）。遇到 HTTP 429 请稍后重试。
 
 报告在 `/var/log/logsentry/reports/日期/风险等级/`。日期按 UTC 计算，风险从高到低为 `critical`、`high`、`medium`、`low`、`none`。直接打开 Markdown 文件阅读。旧报告留在原处。
 
