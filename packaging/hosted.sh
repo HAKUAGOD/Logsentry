@@ -94,11 +94,14 @@ case "$1" in
 Description=Boot isolated LogSentry release check
 Requires=logsentry-drill.service
 After=logsentry-drill.service
+FailureAction=poweroff
 EOF
     sudo ln -sfn logsentry-drill.target rootfs/etc/systemd/system/default.target
     sudo tee rootfs/etc/systemd/system/logsentry-drill.service >/dev/null <<EOF
 [Unit]
 Description=Isolated LogSentry release test
+Requires=dbus.socket dbus.service
+After=dbus.socket dbus.service
 FailureAction=poweroff
 [Service]
 Type=oneshot
@@ -121,6 +124,9 @@ EOF
   guest)
     test "$(cat /proc/1/comm)" = systemd && grep -qw systemd.unit=logsentry-drill.target /proc/cmdline
     trap 'systemctl poweroff --no-block' EXIT
+    # systemd-run --wait needs the system bus even under our minimal target.
+    test -S /run/dbus/system_bus_socket
+    systemctl is-active dbus.service
     mkdir bridge
     tar -xf bridge.tar.gz -C bridge
     sh scripts/install.sh bridge
