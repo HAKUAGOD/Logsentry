@@ -289,6 +289,7 @@ void migrate_config(const std::filesystem::path &input_path,
 
     if (!yaml["control"])
         yaml["control"] = default_control_config();
+    logsentry::initialize_rules(yaml);
 
     if (redaction && redaction["hmac_key"]) {
         write_migration_secret(credential_dir / "redaction.key",
@@ -532,12 +533,12 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (cmd == "rules" && argc >= 4) {
-            if (std::string(argv[3]) == "export" && argc == 4)
-                std::cout << logsentry::export_rules(argv[2]) << '\n';
-            else if (std::string(argv[3]) == "import" && argc == 5)
-                logsentry::import_rules(argv[2], argv[4]);
+            if (std::string(argv[3]) == "export" && (argc == 4 || argc == 5))
+                std::cout << logsentry::export_rules(argv[2], argc == 5 ? argv[4] : "") << '\n';
+            else if (std::string(argv[3]) == "import" && (argc == 5 || argc == 6))
+                logsentry::import_rules(argv[2], argv[4], argc == 6 ? argv[5] : "");
             else
-                throw std::runtime_error("usage: logsentryctl rules export | import FILE");
+                throw std::runtime_error("usage: logsentryctl rules export [SOURCE] | import FILE [SOURCE]");
             return 0;
         }
         if (cmd == "validate-config" && argc >= 3) {

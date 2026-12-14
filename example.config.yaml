@@ -8,6 +8,10 @@ schema_version: 1
 # 本机实例名称，会显示在报告和 Telegram 通知中；长度 1～160 个字符。
 instance: production-server-01
 
+# 顶层 rules 是以后添加日志时复制的模板。省略时采用 config/initial-rules.yaml。
+# 安装程序和添加日志命令会在每个来源下写入独立的 rules 列表。
+# 手写来源省略 rules 时沿用顶层模板。明确清空请在目标来源下写 rules: []。
+
 # 程序使用的系统路径。通常保持默认值。
 paths:
   # 采集游标、分析状态、通知队列和基线数据目录。
@@ -30,7 +34,7 @@ sources:
 
   # 普通逐行文本日志。可添加任意多个条目，也可以写成 files: []。
   files:
-    # 来源唯一名称；投入使用后不要随意修改，否则会建立新的采集游标。
+    # 来源唯一名称，journal 留给系统日志。改名后会建立新的采集游标。
     - name: sshd
       # 要读取的日志绝对路径。
       path: /var/log/auth.log

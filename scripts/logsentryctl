@@ -49,7 +49,8 @@ LogSentry 管理工具 2.4.3
 立即检查：logsentryctl run-now [fast|balanced|deep] [来源名]
 定时任务：logsentryctl schedule add 名称 hourly|daily|weekly|monthly fast|balanced|deep [来源名]
 列出或删除任务：logsentryctl schedule list 或 logsentryctl schedule remove 名称
-规则：logsentryctl rules export > rules.yaml 或 logsentryctl rules import rules.yaml
+规则：logsentryctl rules export [来源名] > rules.yaml 或 logsentryctl rules import rules.yaml [来源名]
+不指定来源时操作新日志的初始模板。系统日志的来源名为 journal。
 证据查询：logsentryctl evidence RUN_ID EVIDENCE_ID
 EOF
     ;;

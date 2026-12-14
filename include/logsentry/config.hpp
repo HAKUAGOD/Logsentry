@@ -2,9 +2,11 @@
 #include "logsentry/stream.hpp"
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <memory>
 #include <re2/re2.h>
+namespace YAML { class Node; }
 namespace logsentry {
 struct FileSource {
     std::string name;
@@ -52,20 +54,29 @@ struct NotificationConfig {
     std::size_t max_response_bytes{65536};
 };
 struct LogRule {
-    std::string source, id, kind, replacement, title, severity, category;
-    bool enabled{true};
+    std::string source, id, kind, replacement, title, severity, category, field{"template"};
+    bool enabled{true}, prompt_injection{false};
     unsigned min_count{1};
     int score{0};
     std::vector<std::string> exclude;
-    std::shared_ptr<const RE2> pattern, after;
+    std::shared_ptr<const RE2> pattern, after, unless;
     bool applies(const std::string &name) const;
+    bool matches(const std::string &text, std::string *key = nullptr) const;
 };
 const std::vector<LogRule> &default_rules();
 std::size_t validate_rule_text(const std::string &text, bool single);
-std::string export_rules(const std::filesystem::path &);
-void import_rules(const std::filesystem::path &, const std::filesystem::path &);
+std::string export_rules(const std::filesystem::path &, const std::string &scope = {});
+void import_rules(const std::filesystem::path &, const std::filesystem::path &,
+                  const std::string &scope = {});
+void initialize_rules(YAML::Node &config);
+void replace_rules(YAML::Node &config, const std::string &scope, const YAML::Node &rules);
+void append_file_source(YAML::Node &config, const std::filesystem::path &path,
+                        std::uint64_t sample_lines = 100);
+using SourceRules = std::map<std::string, std::vector<LogRule>>;
 struct Config {
     std::vector<LogRule> rules{default_rules()};
+    SourceRules source_rules;
+    const std::vector<LogRule> &rules_for(const std::string &scope) const;
     std::string analysis_mode{"balanced"}, job;
     int schema_version{1};
     std::string instance{"default"};

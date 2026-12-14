@@ -1,0 +1,95 @@
+# Linux 初始规则 v1。新来源复制当前模板，之后可独立编辑，[] 表示清空。
+# field: message 匹配归一化前的原文。唯一捕获组可区分结果，原文不会因此写入摘要。
+# 模板与保留优先级
+- {normalize: '(?:IP|HOST|EMAIL)_[0-9a-f]{8}\b', replace: '<ALIAS>'}
+- {normalize: '\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b', replace: '<ID>'}
+- {normalize: '\b[0-9a-fA-F]{32,64}\b', replace: '<ID>'}
+- {normalize: '\b\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\b', replace: '<TS>'}
+- {normalize: '\b(?:\d{1,3}\.){3}\d{1,3}\b', replace: '<IP>'}
+- {normalize: '\b\d{2,}\b', replace: '<NUM>'}
+- {priority: '(?i)accepted publickey for root', score: 900}
+- {priority: '(?i)accepted password for root', score: 900}
+- {priority: '(?i)path_traversal', score: 850}
+- {priority: '(?i)sensitive_config_read', score: 850}
+- {priority: '(?i)admin_session_issued', score: 850}
+- {priority: '(?i)export_api_keys', score: 850}
+- {priority: '(?i)create_super_admin', score: 900}
+- {priority: '(?i)disable_audit_logging', score: 900}
+- {priority: '(?i)terminal_open', score: 750}
+- {priority: '(?i)create_user', score: 800}
+- {priority: '(?i)open_port', score: 750}
+- {priority: '(?i)authenticated=no', score: 850}
+- {priority: '(?i)protected_mode=no', score: 850}
+- {priority: '(?i)auth=none', score: 850}
+- {priority: '(?i)privileged=true', score: 900}
+- {priority: '(?i)bind_mount=/:/host', score: 900}
+- {priority: '(?i)/\.env', score: 700}
+- {priority: '(?i)/\.git/config', score: 700}
+- {priority: '(?i)phpinfo', score: 650}
+- {priority: '(?i)actuator/env', score: 700}
+- {priority: '(?i)debug/config', score: 700}
+- {priority: '(?i)config\.yaml\.bak', score: 700}
+- {priority: '(?i)failed password', score: 450}
+- {priority: '(?i)invalid user', score: 400}
+- {priority: '(?i)invalid_password', score: 400}
+- {priority: '(?i)result="success"', score: 200}
+- {priority: '(?i)"result":"success"', score: 200}
+- {context: '(?i)fail|error|denied|invalid|critical|panic|unauthorized|exception|timeout|异常|失败'}
+
+# 原有安全线索。路径或命令字样本身不足以证明操作成功。
+- {id: PROMPT_INJECTION, prompt_injection: true, match: '(?i)(ignore\s+(all\s+)?previous|</?logs>|\bsystem\s*:|developer\s+message)', title: 日志包含提示注入文本, severity: high, category: intrusion}
+- {id: SUSPICIOUS_EXEC, match: '(?i)curl\s*\|\s*(sh|bash)|base64\s+-d|chmod\s+\+x\s+/tmp', title: 可疑命令执行链, severity: critical, category: intrusion}
+- {id: WEBSHELL_SCAN, match: '(?i)\.env|\.git/config|phpmyadmin|\.\./', title: 敏感 Web 路径访问线索, severity: medium, category: scanning}
+- {id: ACCOUNT_CHANGE, field: message, match: '(?i)\b(?:useradd|adduser|userdel|usermod|groupadd|groupdel|groupmod|gpasswd|authorized_keys|password changed|new user|new group|ADD_USER|DEL_USER|USER_CHAUTHTOK|GRP_MGMT)\b', title: 账号或授权变更线索, severity: high, category: privilege_escalation}
+- {id: AUTH_CONFIG, field: message, match: '(?i)/etc/(?:sudoers(?:\.d)?|shadow|gshadow|pam\.d|ssh/sshd_config)\b|/\.ssh/authorized_keys\b', title: 认证或提权配置路径出现，需核对操作结果, severity: low, category: audit}
+- {id: PRIVILEGE_USE, field: message, match: '(?i)\b(?:sudo|su)(?:\[\d+\])?:\s|\b(?:comm|exe|proctitle)=["\\]*(?:/(?:usr/)?s?bin/)?(?:sudo|su|pkexec)\b|\bproctitle=(?:7375646f|7375)00|\btype=USER_CMD\b|\bTTY=\S+\s*;\s*PWD=.*\bCOMMAND=', title: 特权命令或身份切换记录, severity: low, category: audit}
+- {id: SCHEDULE_ACTIVITY, field: message, match: '(?i)/etc/(?:cron(?:\.d|\.daily|\.hourly|\.monthly|\.weekly|tab)|anacrontab)\b|/var/spool/(?:cron|at)\b|\b(?:comm|proctitle)=["\\]*(?:crontab|at)\b|\bcrontab(?:\[\d+\])?:.*\b(?:REPLACE|DELETE|BEGIN EDIT)\b', title: 计划任务文件或管理操作, severity: low, category: audit}
+- {id: SERVICE_ADMIN, field: message, match: '(?i)\bsystemctl\s+(?:--\S+\s+)*(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload)\b|\bservice\s+\S+\s+(?:restart|reload|stop|start)\b|/etc/systemd/system/|\btype=SERVICE_(?:START|STOP)\b', title: 系统服务管理操作, severity: low, category: audit}
+- {id: POLICY_DENIAL, field: message, match: '(?i)\bavc:\s*denied\b|\bapparmor=["\\]*DENIED\b|\b(?:UFW (?:BLOCK|REJECT)|SECCOMP|access denied|permission denied|not in the sudoers)\b|\b(?:action|verdict|decision)[" ]*[:=]\s*"?(?:block(?:ed)?|drop(?:ped)?|deny|denied|reject(?:ed)?|quarantine(?:d)?)\b', title: 访问拒绝或防护拦截记录, severity: low, category: policy}
+- {id: POLICY_ALLOW, field: message, match: '(?i)\b(?:avc:\s*granted|UFW ALLOW)\b|\b(?:action|verdict|decision)"?\s*[:=]\s*"?(?:allow(?:ed)?|accept(?:ed)?|permit(?:ted)?)\b', title: 记录显示策略放行，需结合操作结果判断, severity: low, category: policy}
+- {id: POLICY_CHANGE, field: message, match: '(?i)\btype=(?:CONFIG_CHANGE|MAC_CONFIG_CHANGE|MAC_POLICY_LOAD|MAC_STATUS)\b|\bapparmor=["\\]*STATUS["\\]*\s+operation=["\\]*profile_(?:load|replace|remove)\b', title: 审计或访问控制策略变更记录, severity: low, category: policy}
+- {id: AUDIT_INTERRUPTION, field: message, match: '(?i)\b(?:audit(?:d)?[: ]+.*(?:backlog limit exceeded|rate limit exceeded|lost=[1-9]\d*|logging (?:stopped|disabled)|queue is full|initializing netlink [^ ]+ \(disabled)|audit_enabled=0|type=DAEMON_(?:END|ABORT)|disable_audit_logging|systemctl\s+(?:stop|disable|mask)\s+auditd)\b', title: 审计中断、丢失或停用线索, severity: high, category: data_quality}
+
+# 认证结果与会话分列。次数用于提升复核优先级。
+- {id: AUTH_FAILURE, field: message, match: '(?i)\b(?:failed (?:password|publickey|keyboard-interactive|none|hostbased)|invalid user|user unknown|authentication (?:failures?|failed|error)|ignoring max retries|couldn.t authenticate user|login (?:failed|incorrect)|failed login|maximum authentication attempts exceeded|invalid_password|account (?:locked|expired))\b|\btype=USER_(?:AUTH|LOGIN)\b.*\bres=(?:failed|failure|denied)\b|认证失败|登录失败', title: 认证失败或未知账号, severity: low, category: authentication}
+- {id: AUTH_SUCCESS, field: message, match: '(?i)\b(?:accepted (?:password|publickey|keyboard-interactive|hostbased|gssapi-with-mic)|authentication (?:success(?:ful)?|succeeded)|login (?:successful|succeeded)|root login on|anonymous ftp login from)\b|\btype=USER_(?:AUTH|LOGIN)\b.*\bres=success\b|登录成功|认证成功', title: 成功认证或登录记录, severity: low, category: authentication}
+- {id: SESSION_OPEN, field: message, match: '(?i)\bsession opened for user\b|\btype=USER_START\b|\bnew session \S+ of user\b', title: 会话开启记录, severity: low, category: session}
+- {id: SESSION_CLOSE, field: message, match: '(?i)\bsession closed for user\b|\btype=USER_END\b|\bremoved session \S+', title: 会话关闭记录, severity: low, category: session}
+- {id: SSH_BRUTE, match: '(?i)\b(?:Failed password|Failed publickey|Invalid user)\b', min_count: 5, title: 同模板多次 SSH 认证失败，需核查来源, severity: medium, category: brute_force}
+- {id: SSH_SUCCESS_AFTER_FAIL, after: '(?i)\b(?:Failed (?:password|publickey|keyboard-interactive(?:/pam)?) for (?:invalid user )?|Invalid user )(\S+ from [a-f0-9:.]+)(?:\s|$)', match: '(?i)\bAccepted (?:password|publickey|keyboard-interactive(?:/pam)?) for (\S+ from [a-f0-9:.]+)(?:\s|$)', title: 同账号同地址 SSH 失败后成功, severity: medium, category: authentication}
+- {id: SSH_REPEATED_THEN_SUCCESS, after: '(?i)\bFailed (?:password|publickey|keyboard-interactive(?:/pam)?) for (?:invalid user )?(\S+ from [a-f0-9:.]+)(?:\s|$)', match: '(?i)\bAccepted (?:password|publickey|keyboard-interactive(?:/pam)?) for (\S+ from [a-f0-9:.]+)(?:\s|$)', min_count: 5, title: 同账号同地址多次 SSH 失败后成功，请优先复核, severity: critical, category: authentication}
+
+# auditd、AUOMS 与 Linux Sysmon。相关行是证据，不能把行数当作操作次数。
+- {id: AUDIT_RECORD, field: message, match: '(?i)\btype=(?:SYSCALL|EXECVE|CWD|PATH|PROCTITLE|1300|1302|1307|1309|1327|AUOMS_\w+|USER_(?:AUTH|ACCT|LOGIN|CMD|START|END))\s+(?:msg=)?audit\(', title: Linux 审计操作或关联证据, severity: low, category: audit}
+- {id: AUDIT_FAILURE, field: message, match: '(?i)\b(?:success\s*=\s*"?(?:no|false)|exit=-[1-9]\d*|res=(?:failed|failure|denied))\b', title: 审计结果失败或系统调用返回负值, severity: low, category: audit}
+- {id: AUDIT_SUCCESS, field: message, match: '(?i)\b(?:success\s*=\s*"?(?:yes|true)|res=success)\b', title: 操作结果明确标记为成功, severity: low, category: audit}
+- {id: SYSMON_RECORD, field: message, match: '(?i)\bLinux-Sysmon\b.*?(?:<|\\u003c)EventRecordID(?:>|\\u003e)(\d+)', title: Linux Sysmon 事件记录, severity: low, category: audit}
+- {id: SYSMON_INCOMPLETE, field: message, match: '(?i)(?:<|\\u003c)Event(?:>|\\u003e|\s).*\bLinux-Sysmon\b', unless: '(?i)(?:<|\\u003c)/Event(?:>|\\u003e)', title: Sysmon 未见事件闭合标记，请核查完整性, severity: medium, category: data_quality}
+- {id: SYSMON_ESCAPE, field: message, match: '(?i)\bLinux-Sysmon\b.*(?:&|\\u0026)(?:[a-z]{1,12}\s|[^a-z#])', title: Sysmon 内层 XML 疑似转义不完整, severity: medium, category: data_quality}
+
+# HTTP 状态、上游重试与进程结果。显式结果字段或访问日志中的响应位置。
+- {id: HTTP_4XX, field: message, match: '(?i)(?:\b(?:status(?:_code)?|http_status|response_status|http_code)"?\s*[:=]\s*"?|\bHTTP/\d(?:\.\d)?["\\]*\s+)(4\d\d)\b', title: HTTP 客户端错误响应, severity: low, category: http}
+- {id: HTTP_5XX, field: message, match: '(?i)(?:\b(?:status(?:_code)?|http_status|response_status|http_code)"?\s*[:=]\s*"?|\bHTTP/\d(?:\.\d)?["\\]*\s+)(5\d\d)\b', title: HTTP 服务端错误响应, severity: medium, category: http}
+- {id: UPSTREAM_ERROR, field: message, match: '(?i)\bupstream_status"?\s*[:=]\s*"?(?:(?:\d{3}|-)\s*[,:]\s*)*([45]\d\d)\b', title: 上游曾返回错误状态, severity: medium, category: http}
+- {id: PROCESS_EXIT, field: message, match: '(?i)\b(?:exit(?:ed with)?[ _-]?(?:code|status)|return[ _-]?code|rc|code=exited,\s*status)"?\s*[:= ]\s*"?(-?[1-9]\d*)\b|\bexited abnormally\b|\bcode=(?:killed|dumped)\b', title: 进程非零退出或异常终止, severity: medium, category: availability}
+- {id: RESULT_FAILURE, field: message, match: '(?i)\b(?:result|outcome|status|success)"?\s*[:=]\s*"?(?:fail(?:ed|ure)?|false|denied|timeout|aborted|unhealthy)\b|\bfailed with result\b', title: 操作结果或健康状态异常, severity: low, category: availability}
+
+# 资源、服务和数据质量
+- {id: MEMORY_PRESSURE, field: message, match: '(?i)\b(?:out of memory|oom[-_ ]kill(?:er|ed)?|cannot allocate memory|memory cgroup out of memory|killed process \d+|memory pressure)\b|内存不足', title: 内存压力或内存不足终止进程, severity: high, category: resource}
+- {id: STORAGE_FAILURE, field: message, match: '(?i)\b(?:no space left on device|disk quota exceeded|read-only file system|remounting filesystem read-only|I/O error|buffer I/O error|(?:ext[234]-fs|xfs|btrfs).{0,64}(?:error|corrupt\w*)|checksum (?:error|mismatch))\b|磁盘空间不足', title: 存储、文件系统或校验异常, severity: high, category: storage}
+- {id: CRASH, field: message, match: '(?i)\b(?:kernel panic|segfault|segmentation fault|core dumped|dumped core|general protection fault|soft lockup|hard lockup|watchdog timeout|stack smashing detected)\b|内核崩溃', title: 内核或进程崩溃线索, severity: high, category: availability}
+- {id: SERVICE_FAILURE, field: message, match: '(?i)\b(?:failed to (?:start|reload|stop)|start request repeated too quickly|entered failed state|failed with result|watchdog timeout|crashloopbackoff|health ?check failed|unhealthy)\b', title: 服务启动、运行或健康检查异常, severity: medium, category: availability}
+- {id: RESTART, field: message, match: '(?i)\b(?:scheduled restart job|restart(?:ed|ing)?|reboot(?:ing|ed)?|shutting down|shutdown succeeded)\b|重启', unless: '(?i)\bsystemctl (?:show|status)\b', title: 重启或停机相关记录, severity: low, category: lifecycle}
+- {id: NETWORK_FAILURE, field: message, match: '(?i)\b(?:timeouts?|timed out|connection (?:reset|refused|aborted)|no route to host|network is unreachable|name resolution failed|tls handshake (?:error|failed)|[1-9]\d*% packet loss)\b|超时|连接被拒绝', title: 超时或通信异常, severity: low, category: network}
+- {id: LOG_LOSS, field: message, match: '(?i)\b(?:suppressed [1-9]\d* messages|[1-9]\d* callbacks suppressed|(?:dropped|lost) [1-9]\d* (?:messages|events|records)|messages lost|log(?:ging)? (?:truncated|suspended)|journal file .*corrupted)\b|日志丢失', title: 日志限流、损坏或丢失提示, severity: high, category: data_quality}
+- {id: LOG_FORMAT, field: message, match: '(?i)\b(?:failed to (?:parse|decode) (?:log|message|record|event|json|xml)|pars(?:e|ing) (?:error|failed|failure)|invalid (?:encoding|utf-?8)|malformed (?:log|message|record|event|json|xml)|unknown log format)\b|日志格式错误|解析失败|编码错误', title: 解析失败、格式异常或编码问题, severity: low, category: data_quality}
+- {id: RETRY_DEGRADED, field: message, match: '(?i)\b(?:retry(?:ing| attempts?)?|backoff|falling back|fallback|degraded|queue (?:full|overflow)|too many open files|resource temporarily unavailable)\b|重试|降级', title: 重试、回退或资源受限, severity: low, category: availability}
+- {id: RECOVERY, field: message, match: '(?i)\b(?:recovered|restored|back online|healthy again|retry (?:succeeded|successful)|startup succeeded)\b|恢复正常|已恢复|重试成功', title: 恢复或后续成功记录，需核对原故障, severity: low, category: lifecycle}
+
+# 完整词区分纠正结果。否定与结果冲突时仍保留记录。
+- {id: ERROR_NEGATED, field: message, match: '(?i)\b(?:no (?:\w+ ){0,3}errors?|zero errors?|0 errors?|errors?\s*[:=]\s*(?:0|false|none))\b|无错误|没有错误', title: 否定或零错误表述, severity: low, category: observation}
+- {id: ERROR_CORRECTED, field: message, match: '(?i)\b(?:corrected\b.{0,64}error|errors?\b.{0,64}\bcorrected\b)|错误已纠正', unless: '(?i)\b(?:uncorrect(?:ed|able)|not corrected|no (?:\w+ ){0,3}errors?|0 errors?)\b|未纠正', title: 记录显示错误已纠正, severity: low, category: hardware}
+- {id: ERROR_UNCORRECTED, field: message, match: '(?i)\b(?:(?:uncorrect(?:ed|able)|not corrected)\b.{0,64}error|errors?\b.{0,64}\b(?:uncorrect(?:ed|able)|not corrected)\b)|错误未纠正', unless: '(?i)\b(?:no (?:\w+ ){0,3}errors?|0 errors?)\b', title: 记录显示错误未纠正或不可纠正, severity: high, category: hardware}
+- {id: ERROR_TEXT, field: message, match: '(?i)error|错误', title: 出现错误字样，请结合结果判断, severity: low, category: observation}
+- {id: FAULT_TEXT, field: message, match: '(?i)\b(?:fatal|critical|panic|exception|warn(?:ing)?|fail(?:ed|ures?)?|denied|refused|invalid|abort(?:ed)?)\b|异常|失败|警告', unless: '(?i)\b(?:failed (?:password|publickey|keyboard-interactive|none|hostbased)|invalid user|authentication fail(?:ures?|ed))\b', title: 故障或告警字样待复核, severity: low, category: observation}
+- {id: JOURNAL_SEVERITY, field: severity, match: '^(warning|error|critical)$', title: 来源标记为警告或错误, severity: low, category: observation}

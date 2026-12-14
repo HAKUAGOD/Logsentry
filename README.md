@@ -92,7 +92,7 @@ sudo logsentryctl setup join /root/logsentry-web01.tar
 | `/run 北京一号` | 现在检查这台机器的日志，结果会发到当前私聊 |
 | `/result web01` | 看上次的风险等级和摘要，不重新检查 |
 | `/jobs web01` | 选择日志，检查一次或添加、修改、删除定时任务 |
-| `/rules web01` | 编辑规则，导入或导出整台机器的 YAML 规则文件 |
+| `/rules web01` | 编辑新日志初始模板，或选择已有日志单独管理规则 |
 | `/sources web01` | 查看日志路径和采集状态，按编号点「停用采集」「启用采集」或「移除来源」。修改需动态码 |
 | `/addlog web01 /var/log/nginx/access.log` | 添加日志文件，按提示回复动态码 |
 | `/schedule web01 2h` | 改成每两小时检查，按提示回复动态码 |
@@ -170,11 +170,11 @@ sudo logsentryctl validate
 
 **修改或删除**　点已有任务，选「修改周期和模式」或「删除任务」。修改会沿用上次读取位置。删除只移除这个任务，保留日志和报告。这里列的是这份日志的专属任务，全机默认周期仍用 `/schedule` 管理。任务来源名可使用英文字母、数字、点、短横线和下划线。
 
-**给一份日志加规则**　点「此日志的专属规则 → 新增专属规则」。选「脱敏」「异常采样」或「高风险告警」，再发一条匹配表达式，例如 `(?i)payment refused`。也可以点「自定义 YAML」填写完整规则，当前日志名会自动填入。专属规则和全机通用规则一起生效。
+**给一份日志加规则**　点「此日志的专属规则 → 新增规则」。选「脱敏」「异常采样」或「高风险告警」，再发一条匹配表达式，例如 `(?i)payment refused`。也可以点「自定义 YAML」填写完整规则。改动只影响选中的日志。系统日志请选 `journal`，同一来源的所有定时任务共用该来源的规则。
 
 **改规则**　点任意规则查看内容，可直接启用、停用或删除。告警规则还能点选风险等级。要改匹配内容等其他字段，点「编辑规则」，发送修改后的单条 YAML，不加开头的列表短横线。
 
-**备份或迁移**　从机器面板点「预处理规则」，或发 `/rules web01`。点「导出 YAML」保存文件。在目标机器点「导入替换」，发送文件或粘贴 YAML 列表。导入会替换该机全部规则，发送 `[]` 会清空。建议先导出备份。只发送规则文件，不要上传配置或密钥。Telegram 管理支持最多 128 条规则，文件上限 48 KiB，单条编辑上限 3000 字节。导出文件沿用 `/copy` 设置。
+**备份或迁移**　`/rules web01` 打开新日志初始模板。要管理已有日志，点「选择已有日志 → 任务和模式 → 此日志的专属规则」。在对应页面点「导出 YAML」备份，点「导入替换」发送规则文件或粘贴列表。导入只替换当前模板或当前来源，发送 `[]` 可清空。不要上传完整配置或密钥。每份列表最多 128 条规则，Telegram 文件上限 48 KiB，单条编辑上限 3000 字节。导出文件沿用 `/copy` 设置。网关与目标机需同时更新到支持独立规则的版本。
 
 修改任务和规则都需要动态码。请核对机器、日志和操作后，在 5 分钟内回复新动态码。同一个码不能重复使用。发 `/cancel` 可以放弃，发 `/pending` 可以核对待办。配置已变化或按钮已过期时，请重新打开列表。
 
@@ -213,16 +213,21 @@ sudo logsentryctl schedule list
 
 ### 改写、停用或删除规则
 
-先导出当前规则。第一次导出会得到可编辑的内置规则。建议留一份原样备份。
+新装时，[Linux 初始规则](config/initial-rules.yaml)会写入 `/etc/logsentry/config.yaml` 顶层的 `rules`，系统日志在 `sources.journal.rules` 保存独立副本。用命令行或 Telegram 添加文件时，当前模板会复制到该文件的 `rules`。**修改模板只影响以后添加的来源。** 已有来源互不影响，重复添加同一路径不会重置规则。
+
+例如，单独编辑 `access.log`，并备份新来源的初始模板。
 
 ```bash
-sudo logsentryctl rules export > original.yaml
+sudo logsentryctl rules export > starter.yaml
+sudo logsentryctl rules export access.log > original.yaml
 cp original.yaml rules.yaml
 nano rules.yaml
-sudo logsentryctl rules import rules.yaml
+sudo logsentryctl rules import rules.yaml access.log
 ```
 
-导入会**整体替换**原规则，下次检查生效。删掉一项就是移除它，加入 `enabled: false` 可暂时停用。文件只写 `[]` 即清空全部模板、采样匹配和本地告警规则。要恢复备份，导入 `original.yaml`。配置中省略 `rules` 会恢复内置规则。外发前的隐私保护由 `redaction.level` 单独管理，只有纯本地使用时才能设为 `off`，启用 AI 后自动使用 `strict`。
+要更新初始模板，编辑 `starter.yaml` 后执行 `sudo logsentryctl rules import starter.yaml`。要让某一份旧日志采用这套规则，另执行 `sudo logsentryctl rules import starter.yaml access.log`。导入会整体替换目标列表，下次检查生效。删除一项即可移除，`enabled: false` 可停用，`rules: []` 表示明确清空。清空来源不会恢复出厂规则。外发前的隐私保护仍由 `redaction.level` 单独管理。
+
+兼容旧配置和手写简写来源时，缺少 `rules` 的来源沿用顶层模板，顶层也缺失时才使用随版本提供的初始列表。通过命令或 Telegram 修改模板前，程序会先把旧来源当时的规则保存为独立副本。直接手写配置时也请为需要独立管理的来源填写 `rules`。配置文件总上限仍为 1 MiB。
 
 以下是可按需合并进导出文件的例子。每行是一条规则，匹配表达式使用 RE2 写法。
 
@@ -234,7 +239,51 @@ sudo logsentryctl rules import rules.yaml
 - {source: pay.service, match: '拒绝付款', min_count: 5, title: 多次拒付需复核, severity: high}
 ```
 
-`mask` 隐藏匹配到的内容，`normalize` 仅改变相似日志如何合并，`priority` 按分数调整模板保留顺序，`context` 让 balanced 关注匹配位置前后，`match` 在合并后的模板上判断是否告警。`min_count` 是本次相同模板出现的次数。带 `after` 的规则按原始日志的出现顺序判断，两个表达式各用一对捕获括号关联同一个值。省略 `source` 会应用到所有来源，也可以加 `exclude: [access.log, pay.service]` 排除指定来源。
+`mask` 隐藏匹配内容，`normalize` 决定相似日志如何合并，`priority` 调整保留顺序，`context` 让 balanced 关注匹配位置前后。`source` 和 `exclude` 在当前列表内进一步按来源名筛选，journal 记录优先使用 systemd 单元名。省略 `source` 即可覆盖当前列表内的所有记录。
+
+| 告警规则写法 | 匹配与分组 |
+| --- | --- |
+| `match` | 默认匹配归一化后的模板。`min_count` 默认为 1，按本轮相同分组计数。 |
+| `field: message` | 在本地匹配归一化、截短前的原始消息。命中组合不同的记录分开，表达式恰有一个捕获组时也按其值区分，例如 HTTP 状态码。输出样本仍按配置脱敏。 |
+| `field: severity` | 匹配采集器提供的等级。普通文件默认为 `info`，日志正文中的级别可用 `message` 匹配。 |
+| `unless` | 对同一字段设置本条规则的排除表达式，其他规则仍可命中。 |
+| `prompt_injection: true` | 对模板匹配设置提示注入标记，随这条规则一起启停。 |
+| `after` 和 `match` | 在本轮、同一来源内按原始消息顺序匹配。两个表达式各用一对捕获括号关联相同的值，`min_count` 统计前序命中。后序命中结束这轮关联，引用最近前序及当前证据。 |
+
+初始模板有 46 条匹配和关联规则、27 条保留优先级、6 条归一化规则和 1 条上下文规则。它们分开收录认证结果、审计操作、策略放行与拒绝、HTTP 与上游错误、退出状态、资源和服务故障、恢复记录及采集异常。成功登录、否定表述和已纠正错误都可查。多条规则命中同一证据时，不能把规则条数当作故障或攻击次数。
+
+选样依据和回放范围见下表。各文件单独回放，未把场景文件名、实验地址或固定日期写入匹配条件。
+
+| 样本 | 用于核对的事实 |
+| --- | --- |
+| [OTRF Linux](https://github.com/OTRF/Security-Datasets/tree/d9d40ef123d2c87d5d3df28c96bcab4f0faccc87/datasets/atomic/linux) 与 [Linux 代理日志](https://github.com/OTRF/Security-Datasets/tree/d9d40ef123d2c87d5d3df28c96bcab4f0faccc87/datasets/compound/Log4Shell) | 18 条 auditd 关联行，50 条 AUOMS 中 23 条失败和 27 条成功。93 条 Sysmon 记录按记录号区分，16 条转义疑点和 1 条未闭合进入复核。 |
+| [Splunk Linux 样本](https://github.com/splunk/attack_data/tree/b9dd4333b240f17a61eebbb5dc0c1ff3c66f2237/datasets/attack_techniques) | 抽取元数据明确的 13 份日志共 6,336 行，另有 3 份仅路径指向 Linux 的日志共 80 行。检查数字和文字审计类型、sudo、计划任务、服务管理、进程崩溃与日志丢失。 |
+| [Loghub Linux](https://github.com/logpai/loghub/tree/dd61d0952749ee7963bde24220d1be5ede023033/Linux) 和 [OpenSSH](https://github.com/logpai/loghub/tree/dd61d0952749ee7963bde24220d1be5ede023033/OpenSSH) | 各 2,000 行。Linux 会话开启、关闭各 123 行。OpenSSH 中的密码失败、成功及会话分别匹配。 |
+| [Apache](https://github.com/logpai/loghub/tree/dd61d0952749ee7963bde24220d1be5ede023033/Apache) 和 [OpenStack](https://github.com/logpai/loghub/tree/dd61d0952749ee7963bde24220d1be5ede023033/OpenStack) | 各 2,000 行，仅作服务日志回放。核对错误字样和 INFO 中的 41 条 404。 |
+
+24 份文件共 14,577 行。关闭模型逐文件回放，`basic` 和 `strict` 均有 9,087 行至少命中一条规则，分别归为 771 和 729 个有报告引用的分组。已核对 OpenSSH 的 520 行密码失败和 OpenStack 的 41 行 INFO 404。选样中没有策略放行、策略变更及通用格式异常规则的正例，这三项使用 [C++ 构造用例](tests/tests.cpp) 验证。收录行数包含正常审计和成功记录，不能用来估算生产召回率。
+
+<details>
+<summary>复核用的 Splunk 文件清单</summary>
+
+从上表固定版本的 `datasets/attack_techniques` 取以下目录中的 .log 文件，读取 Git LFS 原始内容。仅从路径判断的三份为 `linux_path_cron.log`、`linux_path_sudoers.log` 和 `linux_services_restart.log`。
+
+| 目录 | 文件 |
+| --- | --- |
+| `T1053.002/linux_auditd_at` | `linux_auditd_at_execution.log` |
+| `T1053.003/auditd_path_cron` | `path_cron.log` |
+| `T1053.003/linux_auditd_cron_file_audited` | `linux_auditd_cron_file_audited2.log`、`linux_path_cron.log` |
+| `T1053.003/linux_auditd_crontab_edit_new` | `linux_auditd_new_crontab.log` |
+| `T1053.006/linux_services_restart` | `auditd_proctitle_service_restart.log`、`linux_services_restart.log` |
+| `T1068/linux_auditd_copy_fail` | `auth.log`、`kern.log`、`linux_auditd.log` |
+| `T1016/linux_auditd_net_tool_new` | `linux_auditd_net_tool_bucket_new.log` |
+| `T1548.003/linux_auditd_sudo_su` | `auditd_proctitle_sudo.log`、`linux_auditd_sudo_su.log` |
+| `T1548.003/linux_auditd_sudoers_access` | `linux_auditd_sudoers_access.log`、`linux_path_sudoers.log` |
+| `T1033/linux_auditd_whoami_new` | `linux_auditd_new_whoami.log` |
+
+</details>
+
+规则按行提取证据。Sysmon 的转义和闭合检查属于文本筛查，auditd 的多行记录仍需按审计编号核对。现有报告最多列 256 项发现，聚合器最多保留 4,096 个模板，每组只展示部分样本。超限时请检查 `data_quality.truncated`。
 
 ## 常用操作
 

@@ -341,7 +341,7 @@ void validate_management(const Command &command) {
         check_source(a);
     if (command.action == "jobs" || command.action == "rules") {
         if (a.size() != (jobs || scoped ? 4U : 2U) || !a.at("page").is_number_unsigned() ||
-            a.at("page") > 128 || ((jobs || scoped) && a.at("page") == 0))
+            a.at("page") > 128 || (jobs && a.at("page") == 0))
             throw std::runtime_error("invalid page");
         return;
     }
@@ -361,7 +361,7 @@ void validate_management(const Command &command) {
         const bool input = op == "import" || op == "edit" || op == "add";
         const bool indexed = op != "add" && op != "import";
         if ((!input && op != "enable" && op != "disable" && op != "remove") ||
-            a.size() != 3U + input + indexed + (scoped ? 2 : 0) || (scoped && op == "import") ||
+            a.size() != 3U + input + indexed + (scoped ? 2 : 0) ||
             (indexed && (!a.at("index").is_number_unsigned() || a.at("index") >= 128)))
             throw std::runtime_error("invalid rule operation");
         if (input)

@@ -172,7 +172,7 @@ Normalized normalize(const Event &e, const std::string &level, const std::string
             RE2::GlobalReplace(&n.message, *r.pattern, r.replacement);
             if (n.message.size() > 1024 * 1024)
                 throw std::runtime_error("normalization rule output too large");
-        } else if (r.id == "PROMPT_INJECTION" && RE2::PartialMatch(n.message, *r.pattern))
+        } else if (r.prompt_injection && r.matches(n.message))
             n.prompt_injection = true;
     }
     if (n.prompt_injection)
@@ -184,18 +184,47 @@ int security_priority(const AggregateLite &a) {
            (a.spike ? 100 : 0);
 }
 std::string BoundedAggregator::consume(const Event &e, std::string *redacted) {
-    auto n = normalize(e, level_, hmac_key_, rules_);
+    return consume(e, rules_, redacted);
+}
+std::string BoundedAggregator::consume(const Event &e, const std::vector<LogRule> &rules,
+                                       std::string *redacted) {
+    // Only the match set and a digest affect grouping. Captures never become samples.
+    std::vector<std::size_t> matches;
+    std::string partition;
+    int priority = 0;
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+        const auto &rule = rules[i];
+        if (rule.field == "template" || !rule.applies(e.source))
+            continue;
+        std::string key;
+        if (!rule.matches(rule.field == "message" ? e.message : e.severity, &key))
+            continue;
+        matches.push_back(i);
+        partition += std::to_string(i) + ":";
+        if (!key.empty())
+            partition += level_ == "strict" ? stable_alias("key", key, hmac_key_) : id12(key);
+        partition += ';';
+        priority = std::max(priority, 1 + message_priority(false, rule.severity));
+    }
+    auto n = normalize(e, level_, hmac_key_, rules);
     if (redacted)
         *redacted = n.redacted_message;
     n.message = cap_aggregate_text(std::move(n.message));
-    auto id = id12(e.source + '\x1f' + n.message);
+    auto identity = e.source + '\x1f' + n.message;
+    if (e.locator.kind == "journal")
+        identity.insert(0, "journal\x1f");
+    if (!partition.empty())
+        identity += '\x1e' + partition;
+    auto id = id12(identity);
     auto it = values_.find(id);
     if (it == values_.end()) {
         AggregateLite a;
         a.template_id = id;
         a.source = e.source;
         a.normalized_message = n.message;
-        for (const auto &rule : rules_)
+        a.event_matches = std::move(matches);
+        a.rule_priority = priority;
+        for (const auto &rule : rules)
             if (rule.kind == "priority" && rule.applies(e.source) &&
                 RE2::PartialMatch(a.normalized_message, *rule.pattern))
                 a.rule_priority += rule.score;

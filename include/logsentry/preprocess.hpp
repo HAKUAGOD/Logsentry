@@ -19,6 +19,7 @@ std::string redact_basic(std::string);
 std::string redact_strict(std::string, const std::string &);
 struct AggregateLite {
     std::string template_id, source, normalized_message, severity{"info"};
+    std::vector<std::size_t> event_matches;
     std::uint64_t count{0};
     std::string first_seen, last_seen;
     // Journal cursors make a cited aggregate traceable back to the exact
@@ -42,6 +43,7 @@ class BoundedAggregator {
         : max_templates_(n), level_(std::move(level)), hmac_key_(std::move(key)), rules_(rules) {}
     // Returns the normalized aggregate ID used for evidence references.
     std::string consume(const Event &, std::string *redacted = nullptr);
+    std::string consume(const Event &, const std::vector<LogRule> &, std::string *redacted);
     std::vector<AggregateLite> finish() const &;
     std::vector<AggregateLite> finish() &&;
     std::uint64_t overflow_events() const {

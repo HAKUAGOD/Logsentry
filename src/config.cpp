@@ -150,47 +150,7 @@ bool valid_source_name(const std::string &value) {
     return true;
 }
 
-const char *defaults = R"yaml(
-- {normalize: '\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b', replace: '<ID>'}
-- {normalize: '\b[0-9a-fA-F]{32,64}\b', replace: '<ID>'}
-- {normalize: '\b\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\b', replace: '<TS>'}
-- {normalize: '\b(?:\d{1,3}\.){3}\d{1,3}\b', replace: '<IP>'}
-- {normalize: '\b\d{2,}\b', replace: '<NUM>'}
-- {priority: '(?i)accepted publickey for root', score: 900}
-- {priority: '(?i)accepted password for root', score: 900}
-- {priority: '(?i)path_traversal', score: 850}
-- {priority: '(?i)sensitive_config_read', score: 850}
-- {priority: '(?i)admin_session_issued', score: 850}
-- {priority: '(?i)export_api_keys', score: 850}
-- {priority: '(?i)create_super_admin', score: 900}
-- {priority: '(?i)disable_audit_logging', score: 900}
-- {priority: '(?i)terminal_open', score: 750}
-- {priority: '(?i)create_user', score: 800}
-- {priority: '(?i)open_port', score: 750}
-- {priority: '(?i)authenticated=no', score: 850}
-- {priority: '(?i)protected_mode=no', score: 850}
-- {priority: '(?i)auth=none', score: 850}
-- {priority: '(?i)privileged=true', score: 900}
-- {priority: '(?i)bind_mount=/:/host', score: 900}
-- {priority: '(?i)/\.env', score: 700}
-- {priority: '(?i)/\.git/config', score: 700}
-- {priority: '(?i)phpinfo', score: 650}
-- {priority: '(?i)actuator/env', score: 700}
-- {priority: '(?i)debug/config', score: 700}
-- {priority: '(?i)config\.yaml\.bak', score: 700}
-- {priority: '(?i)failed password', score: 450}
-- {priority: '(?i)invalid user', score: 400}
-- {priority: '(?i)invalid_password', score: 400}
-- {priority: '(?i)result="success"', score: 200}
-- {priority: '(?i)"result":"success"', score: 200}
-- {context: '(?i)fail|error|denied|invalid|critical|panic|unauthorized|exception|timeout|异常|失败'}
-- {id: PROMPT_INJECTION, match: '(?i)(ignore\s+(all\s+)?previous|</?logs>|\bsystem\s*:|developer\s+message)', title: 日志包含提示注入文本, severity: high, category: intrusion}
-- {id: SUSPICIOUS_EXEC, match: '(?i)curl\s*\|\s*(sh|bash)|base64\s+-d|chmod\s+\+x\s+/tmp', title: 可疑命令执行链, severity: critical, category: intrusion}
-- {id: WEBSHELL_SCAN, match: '(?i)\.env|\.git/config|phpmyadmin|\.\./', title: 敏感 Web 路径扫描, severity: medium, category: scanning}
-- {id: ACCOUNT_CHANGE, match: '(?i)useradd|authorized_keys|password changed', title: 账户或授权信息变更, severity: high, category: privilege_escalation}
-- {id: SSH_BRUTE, match: '(?i)Failed password|Invalid user', min_count: 5, title: SSH 暴力尝试, severity: medium, category: brute_force}
-- {id: SSH_SUCCESS_AFTER_FAIL, after: '(?i)(?:Failed password|Invalid user).*from\s+((?:\d{1,3}\.){3}\d{1,3})', match: '(?i)Accepted (?:password|publickey).*from\s+((?:\d{1,3}\.){3}\d{1,3})', min_count: 5, title: SSH 多次失败后成功登录, severity: critical, category: intrusion}
-)yaml";
+#include "initial_rules.inc"
 
 std::shared_ptr<const RE2> compile_rule(const std::string &pattern) {
     check_text(pattern, "rule pattern", 512);
@@ -205,7 +165,8 @@ std::vector<LogRule> parse_rules(const YAML::Node &rules) {
     std::vector<LogRule> result;
     for (const auto &item : rules) {
         keys(item, {"source","exclude","enabled","id","mask","match","normalize","replace","context","priority","score",
-                    "after","min_count","title","severity","category"}, "rule");
+                    "after","min_count","title","severity","category","field","unless",
+                    "prompt_injection"}, "rule");
         LogRule r;
         r.source = get(item, "source", std::string("*"));
         r.enabled = get(item, "enabled", true);
@@ -222,7 +183,8 @@ std::vector<LogRule> parse_rules(const YAML::Node &rules) {
                  item["context"] ? "context" : item["priority"] ? "priority" : "match";
         if ((r.kind != "priority" && item["score"]) || (r.kind != "normalize" && item["replace"]) ||
             (r.kind != "match" && (item["title"] || item["severity"] || item["category"] ||
-                                    item["after"] || item["min_count"])))
+                                    item["after"] || item["min_count"] || item["field"] ||
+                                    item["unless"] || item["prompt_injection"])))
             throw std::runtime_error("rule fields do not match rule type");
         r.pattern = compile_rule(item[r.kind].as<std::string>());
         if (r.kind == "priority") {
@@ -235,6 +197,14 @@ std::vector<LogRule> parse_rules(const YAML::Node &rules) {
             if (r.replacement.find('\\') != std::string::npos)
                 throw std::runtime_error("replacement must be literal text");
         } else if (r.kind == "match") {
+            r.field = get(item, "field", std::string("template"));
+            if (r.field != "template" && r.field != "message" && r.field != "severity")
+                throw std::runtime_error("match field must be template, message or severity");
+            if (item["unless"])
+                r.unless = compile_rule(item["unless"].as<std::string>());
+            r.prompt_injection = get(item, "prompt_injection", false);
+            if (r.prompt_injection && r.field != "template")
+                throw std::runtime_error("prompt_injection requires template matching");
             r.title = item["title"].as<std::string>();
             r.severity = item["severity"].as<std::string>();
             r.category = get(item, "category", std::string("other"));
@@ -245,6 +215,8 @@ std::vector<LogRule> parse_rules(const YAML::Node &rules) {
                 r.severity != "high" && r.severity != "critical"))
                 throw std::runtime_error("alert rule requires a title, valid severity and positive count");
             if (item["after"]) {
+                if (item["field"] || item["unless"] || item["prompt_injection"])
+                    throw std::runtime_error("sequence rules match the original messages only");
                 r.after = compile_rule(item["after"].as<std::string>());
                 if (r.after->NumberOfCapturingGroups() != 1 || r.pattern->NumberOfCapturingGroups() != 1)
                     throw std::runtime_error("after and match each require one capture group");
@@ -260,6 +232,18 @@ bool LogRule::applies(const std::string &name) const {
     return enabled && (source == "*" || source == name) &&
            std::find(exclude.begin(), exclude.end(), name) == exclude.end();
 }
+bool LogRule::matches(const std::string &text, std::string *key) const {
+    const bool matched = key && pattern->NumberOfCapturingGroups() == 1
+                             ? RE2::PartialMatch(text, *pattern, key)
+                             : RE2::PartialMatch(text, *pattern);
+    return matched && (!unless || !RE2::PartialMatch(text, *unless));
+}
+
+const std::vector<LogRule> &Config::rules_for(const std::string &scope) const {
+    auto it = source_rules.find(scope);
+    return it == source_rules.end() ? rules : it->second;
+}
+
 const std::vector<LogRule> &default_rules() {
     static const auto rules = parse_rules(YAML::Load(defaults));
     return rules;
@@ -319,8 +303,10 @@ Config load_config(const std::filesystem::path &path) {
     if (sources && !sources.IsMap())
         throw std::runtime_error("sources must be a mapping");
     keys(sources, {"journal", "files"}, "sources");
-    keys(sources["journal"], {"enabled"}, "sources.journal");
+    keys(sources["journal"], {"enabled", "rules"}, "sources.journal");
     config.journal_enabled = get(sources["journal"], "enabled", true);
+    if (sources["journal"] && sources["journal"]["rules"])
+        config.source_rules.emplace("journal", parse_rules(sources["journal"]["rules"]));
     if (sources && sources["files"]) {
         if (!sources["files"].IsSequence())
             throw std::runtime_error("sources.files must be a sequence");
@@ -329,7 +315,7 @@ Config load_config(const std::filesystem::path &path) {
         for (std::size_t i = 0; i < sources["files"].size(); ++i) {
             const auto item = sources["files"][i];
             if (item.IsMap())
-                keys(item, {"name", "path", "enabled", "sample_lines"},
+                keys(item, {"name", "path", "enabled", "sample_lines", "rules"},
                      "sources.files[" + std::to_string(i) + "]");
             FileSource source;
             source.path =
@@ -339,6 +325,8 @@ Config load_config(const std::filesystem::path &path) {
             source.enabled = item.IsMap() ? get(item, "enabled", true) : true;
             source.sample_lines =
                 item.IsMap() ? get<std::uint64_t>(item, "sample_lines", 100) : 100;
+            if (item.IsMap() && item["rules"])
+                config.source_rules.emplace(source.name, parse_rules(item["rules"]));
             config.files.push_back(std::move(source));
         }
     }
@@ -540,7 +528,8 @@ void validate_config(const Config &config) {
 
     std::set<std::string> source_names;
     for (const auto &source : config.files) {
-        if (!valid_source_name(source.name) || !source_names.insert(source.name).second)
+        if (!valid_source_name(source.name) || source.name == "journal" ||
+            !source_names.insert(source.name).second)
             throw std::runtime_error("source names must be unique and safe");
         check_config_path(source.path, "source path");
         if (source.sample_lines == 0 || source.sample_lines > 100'000)
@@ -651,18 +640,115 @@ std::size_t validate_rule_text(const std::string &text, bool single) {
     return parse_rules(rules).size();
 }
 
-std::string export_rules(const std::filesystem::path &config_path) {
-    const auto yaml = YAML::Load(read_config_text(config_path));
-    return yaml["rules"] ? YAML::Dump(yaml["rules"]) : defaults;
+namespace {
+YAML::Node rule_owner(YAML::Node config, const std::string &scope) {
+    if (scope.empty())
+        return config;
+    if (scope == "journal") {
+        if (!config["sources"]["journal"])
+            config["sources"]["journal"] = YAML::Node(YAML::NodeType::Map);
+        return config["sources"]["journal"];
+    }
+    auto files = config["sources"]["files"];
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        auto entry = files[i];
+        auto path = entry.IsScalar() ? entry.as<std::string>() : entry["path"].as<std::string>();
+        if ((entry.IsMap() && entry["name"] ? entry["name"].as<std::string>()
+                                            : std::filesystem::path(path).filename().string()) != scope)
+            continue;
+        if (entry.IsScalar()) {
+            YAML::Node expanded;
+            expanded["path"] = path;
+            files[i] = expanded;
+        }
+        return files[i];
+    }
+    throw std::runtime_error("unknown rule source: " + scope);
 }
 
-void import_rules(const std::filesystem::path &config_path, const std::filesystem::path &input) {
+YAML::Node initial_rules(YAML::Node config) {
+    return config["rules"] ? config["rules"] : YAML::Load(defaults);
+}
+} // namespace
+
+void initialize_rules(YAML::Node &config) {
+    if (!config["rules"])
+        config["rules"] = YAML::Load(defaults);
+    auto journal = rule_owner(config, "journal");
+    config["sources"].SetStyle(YAML::EmitterStyle::Block);
+    journal.SetStyle(YAML::EmitterStyle::Block);
+    if (!journal["rules"])
+        journal["rules"] = YAML::Clone(config["rules"]);
+    auto files = config["sources"]["files"];
+    if (files)
+        files.SetStyle(YAML::EmitterStyle::Block);
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        if (files[i].IsScalar()) {
+            YAML::Node entry;
+            entry["path"] = files[i].as<std::string>();
+            files[i] = entry;
+        }
+        files[i].SetStyle(YAML::EmitterStyle::Block);
+        if (!files[i]["rules"])
+            files[i]["rules"] = YAML::Clone(config["rules"]);
+    }
+}
+
+void replace_rules(YAML::Node &config, const std::string &scope, const YAML::Node &rules) {
+    // Freeze legacy sources before changing the template they previously inherited.
+    if (scope.empty())
+        initialize_rules(config);
+    auto owner = rule_owner(config, scope);
+    owner.SetStyle(YAML::EmitterStyle::Block);
+    owner.remove("rules");
+    owner["rules"] = YAML::Clone(rules);
+}
+
+std::string export_rules(const std::filesystem::path &config_path, const std::string &scope) {
+    auto config = YAML::Load(read_config_text(config_path));
+    auto owner = rule_owner(config, scope);
+    return YAML::Dump(owner["rules"] ? owner["rules"] : initial_rules(config));
+}
+
+void import_rules(const std::filesystem::path &config_path, const std::filesystem::path &input,
+                  const std::string &scope) {
     load_config(config_path);
     auto yaml = YAML::Load(read_config_text(config_path));
-    auto rules = YAML::Load(read_config_text(input));
-    parse_rules(rules);
-    yaml["rules"] = rules;
+    const auto docs = YAML::LoadAll(read_config_text(input));
+    if (docs.size() != 1)
+        throw std::runtime_error("expected one YAML rule list");
+    parse_rules(docs.front());
+    replace_rules(yaml, scope, docs.front());
     save_config(config_path, yaml);
+}
+
+void append_file_source(YAML::Node &config, const std::filesystem::path &path,
+                        std::uint64_t sample_lines) {
+    if (!config["sources"]["files"])
+        config["sources"]["files"] = YAML::Node(YAML::NodeType::Sequence);
+    config["sources"].SetStyle(YAML::EmitterStyle::Block);
+    auto files = config["sources"]["files"];
+    files.SetStyle(YAML::EmitterStyle::Block);
+    if (!files.IsSequence() || files.size() >= 256)
+        throw std::runtime_error("cannot append file source");
+    std::set<std::string> names{"journal"};
+    for (const auto &file : files) {
+        const auto value = file.IsScalar() ? file.as<std::string>() : file["path"].as<std::string>();
+        names.insert(file.IsMap() && file["name"] ? file["name"].as<std::string>()
+                                                  : std::filesystem::path(value).filename().string());
+    }
+    auto name = path.filename().string();
+    for (unsigned suffix = 2; names.count(name); ++suffix)
+        name = path.filename().string() + "-" + std::to_string(suffix);
+    if (!valid_source_name(name))
+        throw std::runtime_error("invalid source name");
+    YAML::Node entry;
+    entry["name"] = name;
+    entry["path"] = path.string();
+    entry["enabled"] = true;
+    entry["sample_lines"] = sample_lines;
+    entry["rules"] = YAML::Clone(initial_rules(config));
+    files.push_back(entry);
 }
 
 bool add_file_source(const std::filesystem::path &config_path, const std::filesystem::path &source,
@@ -677,21 +763,13 @@ bool add_file_source(const std::filesystem::path &config_path, const std::filesy
     const auto canonical = std::filesystem::weakly_canonical(source).string();
     check_config_path(config_path, "configuration path");
     auto yaml = YAML::Load(read_config_text(config_path));
-    auto files = yaml["sources"]["files"];
-    if (!files || !files.IsSequence())
-        yaml["sources"]["files"] = YAML::Node(YAML::NodeType::Sequence);
     for (const auto &item : yaml["sources"]["files"]) {
         const auto value =
             item.IsScalar() ? item.as<std::string>() : get(item, "path", std::string());
         if (!value.empty() && std::filesystem::weakly_canonical(value).string() == canonical)
             return false;
     }
-    YAML::Node entry;
-    entry["name"] = source.filename().string();
-    entry["path"] = canonical;
-    entry["enabled"] = true;
-    entry["sample_lines"] = sample_lines;
-    yaml["sources"]["files"].push_back(entry);
+    append_file_source(yaml, canonical, sample_lines);
     save_config(config_path, yaml);
     return true;
 }

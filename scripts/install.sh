@@ -123,7 +123,7 @@ install -d -o root -g root -m 0755 /usr/share/logsentry /usr/share/logsentry/pro
 refuse_symlink /etc/tmpfiles.d
 install -d -o root -g root -m 0755 /etc/tmpfiles.d
 if ! test -e /etc/logsentry/config.yaml; then
-  install -o root -g logsentry-config -m 0640 "$root/config/default.yaml" /etc/logsentry/config.yaml
+  /usr/bin/logsentry migrate-config "$root/config/default.yaml" /etc/logsentry/config.yaml
 fi
 refuse_symlink /etc/logsentry/server-registry.json
 if ! test -e /etc/logsentry/server-registry.json; then

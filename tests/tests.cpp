@@ -21,6 +21,7 @@
 #include <iostream>
 #include <random>
 #include <sstream>
+#include <yaml-cpp/yaml.h>
 
 namespace fs = std::filesystem;
 static int failures = 0;
@@ -32,11 +33,161 @@ static int failures = 0;
         }                                                                                          \
     } while (0)
 
+static void test_initial_rules(const fs::path &tmp) {
+    using namespace logsentry;
+    const auto config = tmp / "sources.yaml", input = tmp / "starter.yaml";
+    const auto a = tmp / "a.log", b = tmp / "b.log", c = tmp / "c.log";
+    auto yaml = YAML::Load("sources: {journal: {enabled: false}, files: []}");
+    for (const auto *key : {"state_dir", "spool_dir", "report_dir", "lock_file", "prompt_dir"})
+        yaml["paths"][key] = (tmp / key).string();
+    initialize_rules(yaml);
+    std::ofstream(config) << yaml;
+    const auto initial = export_rules(config);
+    CHECK(validate_rule_text(initial, false) == default_rules().size());
+    CHECK(export_rules(config, "journal") == initial);
+    for (auto path : {a, b, c})
+        std::ofstream(path, std::ios::binary) << "status=200\nstatus=200\nstatus=503\nstatus=200\n";
+    CHECK(add_file_source(config, a) && add_file_source(config, b));
+    CHECK(export_rules(config, "a.log") == initial && export_rules(config, "b.log") == initial);
+    for (const auto *bad : {"- {match: a, field: missing, title: a, severity: high}",
+                            "- {match: a, unless: '[', title: a, severity: low}",
+                            "- {normalize: a, field: message, replace: b}",
+                            "- {match: '(a)', after: '(b)', field: message, title: a, severity: high}"}) {
+        std::ofstream(input) << bad;
+        bool rejected = false;
+        try {
+            import_rules(config, input, "b.log");
+        } catch (const std::exception &) {
+            rejected = true;
+        }
+        CHECK(rejected && export_rules(config, "b.log") == initial);
+    }
+    std::ofstream(input) << "[]";
+    import_rules(config, input, "a.log");
+    CHECK(!add_file_source(config, a));
+    std::ofstream(input) << "- {id: NEXT, field: message, match: 'status=503', title: next, severity: high}";
+    import_rules(config, input);
+    CHECK(add_file_source(config, c));
+    CHECK(export_rules(config, "c.log") == export_rules(config));
+    std::ofstream(input) << "[]";
+    import_rules(config, input);
+    auto installed = load_config(config);
+    CHECK(installed.rules.empty() && installed.rules_for("a.log").empty());
+    CHECK(installed.rules_for("c.log").size() == 1 && export_rules(config, "b.log") == initial);
+    CHECK(export_rules(config, "journal") == initial);
+    auto summary = run_pipeline(installed, true, true);
+    CHECK(summary.at("local_findings").size() == 2);
+    for (const auto &finding : summary.at("local_findings")) {
+        const auto id = finding.at("rule_id");
+        CHECK(id == "HTTP_5XX" || id == "NEXT");
+        bool located = false;
+        for (const auto &group : summary.at("aggregates")) {
+            if (group.at("template_id") != finding.at("evidence").at(0))
+                continue;
+            CHECK(group.at("source") == (id == "NEXT" ? "c.log" : "b.log"));
+            CHECK(group.at("count") == 1 && group.at("samples").at(0) == "status=503");
+            located = true;
+        }
+        CHECK(located);
+    }
+    const auto result = run_pipeline(installed, false, true);
+    CHECK(result.at("findings").size() == 2 && result.at("findings").at(0).at("rule_id") == "NEXT");
+    auto legacy = YAML::Load("rules: [{mask: one}]\nsources: {files: ['/var/log/a.log']}");
+    replace_rules(legacy, "", YAML::Load("[]"));
+    CHECK(legacy["sources"]["files"][0]["rules"][0]["mask"].as<std::string>() == "one");
+    CHECK(legacy["sources"]["journal"]["rules"].size() == 1);
+    auto scoped_import = control::make_command("node-1", "change_rules",
+        {{"node_key_id", std::string(16, 'a')}, {"revision", std::string(64, 'a')},
+         {"name", "a.log"}, {"path", "/var/log/a.log"}, {"op", "import"}, {"yaml", "[]"}},
+        "123", "totp");
+    control::validate_unsigned_command_shape(scoped_import);
+    auto scoped_export = control::make_command("node-1", "rules",
+        {{"node_key_id", std::string(16, 'a')}, {"name", "journal"}, {"path", ""}, {"page", 0u}},
+        "123", "none");
+    control::validate_unsigned_command_shape(scoped_export);
+    bool rejected = false;
+    scoped_import.approval_level = "none";
+    try {
+        control::validate_unsigned_command_shape(scoped_import);
+    } catch (const std::exception &) {
+        rejected = true;
+    }
+    CHECK(rejected);
+
+    // Journal entries name the unit as their source, even when a file has that name.
+    Config per_source;
+    per_source.source_rules["journal"] = {};
+    BoundedAggregator mixed(8);
+    Event unit;
+    unit.source = "app.service";
+    unit.message = "status=500";
+    unit.locator.kind = "journal";
+    mixed.consume(unit, per_source.rules_for("journal"), nullptr);
+    unit.locator.kind = "file";
+    mixed.consume(unit, per_source.rules_for(unit.source), nullptr);
+    bool truncated = false;
+    CHECK(detect_local(mixed.finish(), per_source, truncated).size() == 1 && !truncated);
+
+    BoundedAggregator strict(8, "strict", std::string(32, 'k'));
+    for (auto message : {"10:20:30 status=503", "10:21:35 status=503", "10:21:36 status=502"}) {
+        unit.message = message;
+        strict.consume(unit);
+    }
+    CHECK(strict.finish().size() == 2);
+
+    const auto hits = [](const std::string &message, std::string severity = "info") {
+        Event e;
+        e.message = message;
+        e.severity = severity;
+        BoundedAggregator agg(8, "strict", std::string(32, 'k'));
+        agg.consume(e);
+        std::set<std::string> ids;
+        for (const auto &finding : detect_local(agg.finish()))
+            ids.insert(finding.rule_id.value());
+        return ids;
+    };
+    CHECK(hits("healthy status=200 exit_code=0").empty());
+    CHECK(hits("request bytes=503 upstream_status=200").empty());
+    CHECK(hits("status=200 upstream_status=\"200, 503, 200\"").count("UPSTREAM_ERROR"));
+    CHECK(hits("INFO GET / HTTP/1.1\" status: 404").count("HTTP_4XX"));
+    CHECK(hits("worker: code=exited, status=12/FAILURE").count("PROCESS_EXIT"));
+    CHECK(hits("kernel: memory error corrected").count("ERROR_CORRECTED"));
+    const auto uncorrected = hits("kernel: memory error uncorrected");
+    CHECK(uncorrected.count("ERROR_UNCORRECTED") && !uncorrected.count("ERROR_CORRECTED"));
+    const auto negative = hits("no errors");
+    CHECK(negative.count("ERROR_NEGATED") && !negative.count("ERROR_UNCORRECTED"));
+    CHECK(hits("no uncorrected errors").count("ERROR_UNCORRECTED") == 0);
+    CHECK(hits("Failed password for alice from 2001:db8::1").count("AUTH_FAILURE"));
+    CHECK(hits("pam_unix(sshd:auth): authentication failure").count("AUTH_FAILURE"));
+    CHECK(hits("Accepted publickey for alice from 2001:db8::1").count("AUTH_SUCCESS"));
+    CHECK(hits("type=PATH msg=audit(1.1:2): name=\"/etc/cron.d/test\"").count("SCHEDULE_ACTIVITY"));
+    CHECK(hits("type=SYSCALL msg=audit(1.1:2): success=yes exit=42").count("PROCESS_EXIT") == 0);
+    CHECK(hits("INFO type=AUOMS_EXECVE audit(1.1:2): success=no exit=-2").count("AUDIT_FAILURE"));
+    CHECK(hits("audit: type=1300 audit(1.1:2): success=yes exit=0").count("AUDIT_RECORD"));
+    CHECK(hits("type=USER_AUTH msg=audit(1.1:2): res=success").count("AUTH_SUCCESS"));
+    CHECK(hits("type=USER_LOGIN msg=audit(1.1:2): res=failed").count("AUTH_FAILURE"));
+    CHECK(hits("type=USER_CMD msg=audit(1.1:2): res=success").count("AUTH_SUCCESS") == 0);
+    CHECK(hits("kernel: [UFW ALLOW] IN=eth0").count("POLICY_ALLOW"));
+    CHECK(hits(R"({"decision":"allow"})").count("POLICY_ALLOW"));
+    CHECK(hits("verdict=drop").count("POLICY_DENIAL") && !hits("verdict=drop").count("POLICY_ALLOW"));
+    CHECK(hits("type=CONFIG_CHANGE msg=audit(1.1:2): op=add_rule").count("POLICY_CHANGE"));
+    CHECK(!hits("service: allow list unchanged").count("POLICY_ALLOW"));
+    CHECK(hits("rsyslogd: failed to parse message").count("LOG_FORMAT"));
+    CHECK(hits("invalid UTF-8 sequence").count("LOG_FORMAT"));
+    CHECK(!hits("logs parsed successfully").count("LOG_FORMAT"));
+    CHECK(hits("Linux-Sysmon <EventRecordID>21</EventRecordID> &lt bad").count("SYSMON_ESCAPE"));
+    CHECK(!hits("Linux-Sysmon <EventRecordID>21</EventRecordID> &lt;").count("SYSMON_ESCAPE"));
+    CHECK(hits("kernel: segfault at 0").count("CRASH"));
+    CHECK(hits("something happened", "warning").count("JOURNAL_SEVERITY"));
+    CHECK(hits(std::string(17000, 'x') + " status=504").count("HTTP_5XX"));
+}
+
 int main() {
     auto tmp = fs::temp_directory_path() /
                ("logsentry-cpp-test-" + std::to_string(std::random_device{}()));
     fs::create_directories(tmp);
     try {
+        test_initial_rules(tmp);
         CHECK(logsentry::stable_event_id("s", "t", "m") ==
               logsentry::stable_event_id("s", "t", "m"));
         logsentry::DataQuality q;
@@ -594,7 +745,23 @@ int main() {
         success.event_id = "accepted-id";
         success.message = "Accepted publickey for root from 203.0.113.9";
         sequence.consume(success);
-        CHECK(sequence.findings().size() == 1 && sequence.findings()[0].severity == "critical");
+        CHECK(sequence.findings().size() == 2 && logsentry::risk_floor(sequence.findings()) == "critical");
+        for (const auto &finding : sequence.findings())
+            CHECK(finding.evidence == std::vector<std::string>({"fail4", "accepted-id"}));
+        sequence.consume(success);
+        CHECK(sequence.findings().size() == 2);
+        logsentry::SequenceDetector single;
+        logsentry::Event failure;
+        failure.event_id = "failure-id";
+        failure.message = "Failed password for alice from 2001:db8::2 port 123";
+        single.consume(failure);
+        success.message = "Accepted publickey for bob from 2001:db8::2 port 456";
+        single.consume(success);
+        CHECK(single.findings().empty());
+        success.message = "Accepted publickey for alice from 2001:db8::2 port 789";
+        single.consume(success);
+        CHECK(single.findings().size() == 1 &&
+              single.findings()[0].evidence == std::vector<std::string>({"failure-id", "accepted-id"}));
         auto profile = logsentry::validate_profile({{"format", "syslog"},
                                                     {"retained_fields", {"message"}},
                                                     {"template_fields", {"message"}}});

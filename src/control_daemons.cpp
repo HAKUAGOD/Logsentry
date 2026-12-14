@@ -427,25 +427,22 @@ json apply_config_patch(const BrokerSettings &settings, const Command &command) 
     auto patches = command.args.value("patches", json::array());
     if (command.action == "change_rules") {
         const auto &args = command.args;
-        const auto current = export_rules(settings.logsentry_config);
+        const auto scope = args.value("name", "");
+        const auto current = export_rules(settings.logsentry_config, scope);
         if (sha256_hex(current) != args.at("revision"))
             throw ActionFailure("source_changed", 0);
         auto rules = YAML::Load(current);
         const auto op = args.at("op").get<std::string>();
-        const auto scope = args.value("name", "");
         YAML::Node replacement;
-        if (args.contains("yaml")) {
+        if (args.contains("yaml"))
             replacement = YAML::Load(args.at("yaml").get<std::string>());
-            if (!scope.empty())
-                replacement["source"] = scope;
-        }
         if (op == "import")
             rules = replacement;
         else if (op == "add")
             rules.push_back(replacement);
         else {
             const auto i = args.at("index").get<unsigned>();
-            if (i >= rules.size() || (!scope.empty() && rules[i]["source"].as<std::string>("*") != scope))
+            if (i >= rules.size())
                 throw ActionFailure("source_changed", 0);
             if (op == "remove")
                 rules.remove(i);
@@ -455,7 +452,7 @@ json apply_config_patch(const BrokerSettings &settings, const Command &command) 
                 rules[i]["enabled"] = op == "enable";
         }
         validate_rule_text(YAML::Dump(rules), false);
-        yaml["rules"] = rules;
+        replace_rules(yaml, scope, rules);
         changed.push_back("rules");
     }
     if (control::is_log_edit(command.action)) {
@@ -465,20 +462,10 @@ json apply_config_patch(const BrokerSettings &settings, const Command &command) 
     if (command.action == "addlog") {
         const fs::path path = command.args.at("path").get<std::string>();
         check_remote_log(path);
-        std::set<std::string> names;
-        for (const auto &file : config.files) {
+        for (const auto &file : config.files)
             if (file.path.lexically_normal() == path)
                 return {{"updated", false}, {"enabled", file.enabled}};
-            names.insert(file.name);
-        }
-        auto name = path.filename().string();
-        for (unsigned suffix = 2; names.count(name); ++suffix)
-            name = path.filename().string() + "-" + std::to_string(suffix);
-        YAML::Node entry;
-        entry["path"] = path.string();
-        entry["name"] = name;
-        entry["enabled"] = true;
-        yaml["sources"]["files"].push_back(entry);
+        append_file_source(yaml, path);
         changed.push_back("files");
     }
     for (const auto &patch : patches) {
@@ -675,7 +662,7 @@ json manage_jobs(const Command &cmd) {
 }
 
 json list_rules(const BrokerSettings &settings, const Command &cmd) {
-    const auto text = export_rules(settings.logsentry_config);
+    const auto text = export_rules(settings.logsentry_config, cmd.args.value("name", ""));
     if (text.size() > 48 * 1024)
         throw ActionFailure("rules_large", 0);
     const auto page = cmd.args.at("page").get<unsigned>();
@@ -684,11 +671,8 @@ json list_rules(const BrokerSettings &settings, const Command &cmd) {
     const auto rules = YAML::Load(text);
     json items = json::array();
     unsigned count = 0;
-    const auto scope = cmd.args.value("name", "");
     for (std::size_t i = 0; i < rules.size(); ++i) {
         const auto rule = rules[i];
-        if (!scope.empty() && rule["source"].as<std::string>("*") != scope)
-            continue;
         if (count++ / 6 != page - 1)
             continue;
         const auto kind = rule["mask"] ? "mask" : rule["normalize"] ? "normalize" :
@@ -2517,9 +2501,9 @@ class GatewayApp {
             return verb + "定时任务 " + args.value("job", "") + "\n" + args.value("name", "") +
                    " · " + period_name(args.at("period")) + " · " + args.value("mode", "");
         if (op == "import")
-            return "整套替换此机器的预处理规则，共 " +
+            return "整套替换「" + args.value("name", "新日志初始模板") + "」的规则，共 " +
                 std::to_string(validate_rule_text(args.at("yaml"), false)) + " 条。旧规则将被覆盖。";
-        return args.value("name", "本机") + " · " + verb + "规则" + (args.contains("index") ?
+        return args.value("name", "新日志初始模板") + " · " + verb + "规则" + (args.contains("index") ?
             " #" + std::to_string(args.at("index").get<unsigned>() + 1) : "") +
             (args.contains("yaml") ? "\n" + args.value("yaml", "") : "");
     }
@@ -2601,7 +2585,7 @@ class GatewayApp {
             } else if (command.action == "rules" && command.args.at("page") == 0) {
                 file_content = data.at("yaml").get<std::string>();
                 validate_rule_text(file_content, false);
-                text += "预处理规则 · 仅含规则。编辑后可用「导入替换」发回来。";
+                text += command.args.value("name", "新日志初始模板") + " · 编辑后可用「导入替换」发回来。";
             } else if (command.action == "jobs" || command.action == "rules") {
                 const bool jobs = command.action == "jobs";
                 const auto page = command.args.at("page").get<unsigned>();
@@ -2643,10 +2627,12 @@ class GatewayApp {
                     rows.push_back(json::array({source_button("添加定时任务", "job_period", args),
                                                 source_button("返回采集列表", "sources", json::object())}));
                 } else {
-                    if (args.contains("name"))
-                        text += args.value("name", "") + " · 仅显示专属规则，通用规则仍会生效。\n";
+                    text += args.contains("name") ? args.value("name", "") + " · 修改仅影响此来源。\n"
+                                                  : "新日志初始模板 · 修改仅影响以后添加的日志。\n";
                     text += "预处理规则 · 共 " + std::to_string(count) +
-                            " 条\n点规则查看内容、启停、编辑或删除。* 表示所有来源。";
+                            " 条\n点规则查看内容、启停、编辑或删除。* 表示不限来源名。";
+                    auto download = command.args;
+                    download["page"] = 0u;
                     args["revision"] = data.at("revision");
                     for (const auto &item : data.at("items")) {
                         auto detail = args;
@@ -2665,13 +2651,11 @@ class GatewayApp {
                     auto add = args;
                     add["op"] = "add";
                     args["op"] = "import";
-                    if (args.contains("name")) {
-                        rows.push_back(json::array({source_button("新增专属规则", "rule_kind", add),
-                            source_button("所有规则和导入导出", "rules", {{"node_key_id", result.key_id}, {"page", 1u}})}));
-                    } else
-                        rows.push_back(json::array({source_button("新增规则", "rule_kind", add),
-                            source_button("导入替换", "rule_input", args),
-                            source_button("导出 YAML", "rules", {{"node_key_id", result.key_id}, {"page", 0u}})}));
+                    rows.push_back(json::array({source_button("新增规则", "rule_kind", add),
+                        source_button("导入替换", "rule_input", args),
+                        source_button("导出 YAML", "rules", download)}));
+                    if (!args.contains("name"))
+                        rows.push_back(json::array({source_button("选择已有日志", "sources", json::object())}));
                 }
                 if (!nav.empty())
                     rows.push_back(nav);
@@ -3196,7 +3180,7 @@ class GatewayApp {
             }
             rows.push_back(choices);
         } else if (action == "rule_detail") {
-            text += args.value("name", "本机") + " · 规则 #" + std::to_string(args.at("index").get<unsigned>() + 1) + "\n" + args.value("yaml", "");
+            text += args.value("name", "新日志初始模板") + " · 规则 #" + std::to_string(args.at("index").get<unsigned>() + 1) + "\n" + args.value("yaml", "");
             const bool enabled = args.at("enabled");
             const auto page = args.at("page");
             args.erase("page");
@@ -3230,7 +3214,7 @@ class GatewayApp {
             args["page"] = page;
             rows.push_back(json::array({make("返回规则列表", "rules", args)}));
         } else if (action == "rule_kind") {
-            text += args.value("name", "全部来源") + " · 选择规则类型，下一步发送匹配表达式。";
+            text += args.value("name", "新日志初始模板") + " · 选择规则类型，下一步发送匹配表达式。";
             json choices = json::array();
             for (const auto &kind : {std::pair{"脱敏", "mask"}, {"异常采样", "context"}, {"高风险告警", "match"}}) {
                 auto preset = args;
@@ -3242,10 +3226,11 @@ class GatewayApp {
         } else if (action == "rule_input") {
             store_.set_pending_payload(admin, {{"action", action}, {"args", args}, {"server_id", server.server_id},
                                               {"fingerprint", server.fingerprint}});
+            text += args.value("name", "新日志初始模板") + "\n";
             text += args.contains("preset") ? "请发送一条 RE2 匹配表达式，例如 (?i)payment refused。确认后才生效。" :
                     args.at("op") == "import" ?
                 "请在 5 分钟内发送 YAML 文件或粘贴规则列表，最多 48 KiB。导入会整套替换，[] 表示清空。请勿发送完整配置或密钥。" :
-                "请在 5 分钟内发送一条完整的 YAML 规则，不加列表短横线。例如\n{source: access.log, context: 'timeout'}";
+                "请在 5 分钟内发送一条完整的 YAML 规则，不加列表短横线。例如\n{context: 'timeout'}";
             rows.push_back(json::array({button("取消", "/cancel")}));
         } else
             return false;
@@ -3289,11 +3274,6 @@ class GatewayApp {
                     }
                     const bool single = args.at("op") != "import";
                     validate_rule_text(yaml, single);
-                    if (args.contains("name")) {
-                        auto rule = YAML::Load(yaml);
-                        rule["source"] = args.at("name").get<std::string>();
-                        yaml = YAML::Dump(rule);
-                    }
                     args["yaml"] = yaml;
                     if (args.dump().size() > 64 * 1024 || (single && yaml.size() > 3000))
                         throw std::runtime_error("large rule");

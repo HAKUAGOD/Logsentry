@@ -17,6 +17,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# The importable starter list also supplies the fallback for pre-rules configurations.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS config/initial-rules.yaml)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/config/initial-rules.yaml" INITIAL_RULES)
+file(CONFIGURE OUTPUT initial_rules.inc CONTENT [=[constexpr auto defaults = R"rules(@INITIAL_RULES@)rules";]=] @ONLY)
+
 add_library(logsentry_core
     src/domain.cpp
     src/state.cpp
@@ -41,7 +46,7 @@ add_library(logsentry_core
     src/control.cpp
     src/control_daemons.cpp
 )
-target_include_directories(logsentry_core PUBLIC include)
+target_include_directories(logsentry_core PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_property(SOURCE src/main.cpp src/control_daemons.cpp APPEND PROPERTY COMPILE_DEFINITIONS
     LOGSENTRY_VERSION="${PROJECT_VERSION}" LOGSENTRY_BUILD_ID="${LOGSENTRY_BUILD_ID}")
 target_link_libraries(logsentry_core PUBLIC yaml-cpp ZLIB::ZLIB CURL::libcurl OpenSSL::Crypto OpenSSL::SSL PkgConfig::SYSTEMD PkgConfig::RE2 ${LOGSENTRY_SQLITE_LIB})

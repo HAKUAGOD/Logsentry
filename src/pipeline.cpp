@@ -68,9 +68,12 @@ std::vector<Finding> stored_findings(const json &s) {
         f.category = j.value("category", "other");
         f.evidence = j.value("evidence", std::vector<std::string>{});
         f.reasoning = j.value("reasoning", "");
+        if (j.contains("rule_id") && j["rule_id"].is_string())
+            f.rule_id = j["rule_id"].get<std::string>();
         f.recommendation = j.value("recommendation", std::vector<std::string>{});
         if (f.title.size() > 512 || f.severity.size() > 16 || f.confidence.size() > 16 ||
-            f.category.size() > 128 || f.reasoning.size() > 4096 || f.evidence.size() > 32 ||
+            f.category.size() > 128 || (f.rule_id && f.rule_id->size() > 80) ||
+            f.reasoning.size() > 4096 || f.evidence.size() > 32 ||
             f.recommendation.size() > 16)
             throw StateError("spool local finding exceeds the safety limit");
         for (const auto &id : f.evidence)
@@ -201,7 +204,8 @@ class AnalysisInput {
     bool active() const {
         return config.analysis_mode != "fast" && (dry || config.llm.enabled);
     }
-    void consume(const Event &e, const std::string &id, const std::string &text) {
+    void consume(const Event &e, const std::string &id, const std::string &text,
+                 const std::vector<LogRule> &rules) {
         ++records;
         if (deep) {
             // JSON escaping can expand one character to six bytes.
@@ -219,10 +223,11 @@ class AnalysisInput {
         }
         if (rows.size() >= 128 || bytes >= budget)
             return;
-        bool anomaly = e.severity == "error" || e.severity == "critical";
-        for (const auto &rule : config.rules)
+        bool anomaly = false;
+        for (const auto &rule : rules)
             if ((rule.kind == "match" || rule.kind == "context") && rule.applies(e.source) &&
-                RE2::PartialMatch(text, *rule.pattern))
+                rule.matches(rule.field == "message" ? e.message :
+                             rule.field == "severity" ? e.severity : text))
                 anomaly = true;
         auto end = std::min<std::size_t>(text.size(), 1024);
         while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
@@ -303,8 +308,9 @@ json analyze(const Config &c, const std::string &id, const json &summary, const 
                                                                   : "历史摘要未通过当前脱敏要求";
         auto report = degraded_report(f, q, reason);
         report["status"] = "complete";
-        report["summary"] = f.empty() ? "本地规则未发现异常，未进行模型分析。"
-                                      : "本地规则发现异常，请复核证据。未进行模型分析。";
+        report["summary"] = !q.complete ? "本次采集或规则结果不完整，请核查数据缺口。未进行模型分析。"
+            : f.empty() ? "本地规则未命中，未进行模型分析。"
+                        : "本地规则已收录相关日志，请复核证据。未进行模型分析。";
         return report;
     }
     PromptRegistry prompts(c.prompt_dir);
@@ -422,10 +428,11 @@ json run_pipeline(const Config &c, bool dry_run, bool force_full, bool increment
     json positions = force_full ? json::object() : collector.value("sources", json::object());
     auto sink = [&](Event &&event) {
         std::string text;
-        const auto evidence_id = aggregator.consume(event, input.active() ? &text : nullptr);
-        sequences.consume(event, evidence_id, c.rules);
+        const auto &rules = c.rules_for(event.locator.kind == "journal" ? "journal" : event.source);
+        const auto evidence_id = aggregator.consume(event, rules, input.active() ? &text : nullptr);
+        sequences.consume(event, evidence_id, rules);
         if (input.active())
-            input.consume(event, evidence_id, text);
+            input.consume(event, evidence_id, text, rules);
     };
     if (c.journal_enabled) {
         JournalPosition old;
@@ -457,14 +464,29 @@ json run_pipeline(const Config &c, bool dry_run, bool force_full, bool increment
         throw std::runtime_error(detail.str());
     }
     auto next_baseline = apply_baseline(all, baseline);
-    auto findings = detect_local(all, c.rules);
-    findings.insert(findings.end(), sequences.findings().begin(), sequences.findings().end());
+    bool truncated = aggregator.overflow_events() != 0 || sequences.truncated();
+    auto findings = detect_local(all, c, truncated);
+    std::set<std::string> retained;
+    for (const auto &a : all)
+        retained.insert(a.template_id);
+    for (const auto &finding : sequences.findings()) {
+        if (std::all_of(finding.evidence.begin(), finding.evidence.end(),
+                        [&](const std::string &id) { return retained.count(id); }))
+            findings.push_back(finding);
+        else
+            truncated = true;
+    }
     if (findings.size() > 256) {
         std::stable_sort(findings.begin(), findings.end(), [&](const Finding &left,
                                                                const Finding &right) {
             return severity_rank(left.severity) > severity_rank(right.severity);
         });
         findings.resize(256);
+        truncated = true;
+    }
+    if (truncated) {
+        quality.complete = false;
+        quality.truncated = true;
     }
     std::set<std::string> evidence_ids;
     for (const auto &f : findings)
