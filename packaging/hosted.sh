@@ -78,8 +78,15 @@ case "$1" in
     for dep in "${deps[@]}"; do [[ "$dep" =~ ^[a-z0-9][a-z0-9+.-]+$ ]]; done
     docker run --name runtime -v "$PWD/packaging:/packaging:ro" -v /etc/ssl/certs/ca-certificates.crt:/ca.pem:ro \
       -e PLATFORM -e TIER "$image" bash /packaging/hosted.sh runtime "${deps[@]}"
-    sudo apt-get -qq update
-    sudo apt-get -y --no-install-recommends install qemu-system-x86 linux-image-virtual initramfs-tools
+    # The Ubuntu 24.04 runner also carries unrelated third-party feeds. Only
+    # its signed Ubuntu archive supplies the host kernel and virtualizer.
+    host_sources=/etc/apt/sources.list.d/ubuntu.sources
+    test -s "$host_sources"
+    grep -Eq '^Signed-By:[[:space:]]+/usr/share/keyrings/ubuntu-archive-keyring.gpg[[:space:]]*$' "$host_sources"
+    host_apt=(sudo apt-get -o "Dir::Etc::sourcelist=$host_sources" -o Dir::Etc::sourceparts=-
+              -o Acquire::Retries=3 -o APT::Update::Error-Mode=any)
+    "${host_apt[@]}" -qq update
+    "${host_apt[@]}" -y --no-install-recommends install qemu-system-x86 linux-image-virtual initramfs-tools
     kernel=$(ls -v /boot/vmlinuz-*-generic | tail -1)
     initrd=/boot/initrd.img-${kernel#/boot/vmlinuz-}
     if ! sudo test -s "$initrd"; then sudo update-initramfs -c -k "${kernel#/boot/vmlinuz-}"; fi

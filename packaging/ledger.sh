@@ -11,6 +11,32 @@ parent=()
 if [[ -n "$PARENT" ]]; then parent=(-p "$PARENT"); fi
 blob=$(git hash-object -w ledger.db)
 tree=$(printf '100644 blob %s\tledger.db\n' "$blob" | git mktree)
-commit=$(git commit-tree "$tree" "${parent[@]}" -m "$1 $(jq -r '"b\(.build_seq)-r\(.recipe) \(.sha)"' <<<"$BUNDLE")")
-git push origin "$commit:refs/heads/release-ledger"
+[[ "$1" = reserve || "$1" = publish ]]
+[[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+[[ "$1" != publish || -n "$PARENT" ]]
+label=$(jq -er '"b\(.build_seq)-r\(.recipe) \(.sha)"' <<<"$BUNDLE")
+binding=$(git hash-object --stdin <<<"$BUNDLE")
+identity="$label run=$GITHUB_RUN_ID bundle=$binding"
+message="$1 $identity"
+if [[ "$1" = publish ]]; then
+  owner=$(git show -s --format='%B' "$PARENT")
+  [[ "$owner" = "reserve $identity" ]]
+fi
+ref=refs/heads/release-ledger
+current=$(git ls-remote --refs origin "$ref")
+tip=${current%%$'\t'*}
+if [[ "$tip" = "$PARENT" ]]; then
+  commit=$(git commit-tree "$tree" "${parent[@]}" -m "$message")
+else
+  # A GitHub failed-job rerun retains the original reservation artifact and
+  # run ID. Never rebase an old lease onto another run's (or published) tip.
+  [[ "$1" = reserve && -n "$tip" ]]
+  saved=$(git show -s --format='%P:%T:%B' "$tip")
+  if [[ "$saved" != "$PARENT:$tree:$message" ]]; then
+    echo 'Release ledger changed; refusing a stale reservation' >&2
+    exit 1
+  fi
+  commit=$tip
+fi
+git push origin "$commit:$ref"
 echo "PARENT=$commit" >> "$GITHUB_ENV"

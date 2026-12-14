@@ -29,6 +29,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Test release-lease retries against an isolated local remote
+        run: python3 -IB packaging/ledger-test.py
       - id: allocate
         env:
           BASE: ${{ vars.LOGSENTRY_BASE_SHA }}
