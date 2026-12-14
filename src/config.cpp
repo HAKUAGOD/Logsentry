@@ -364,6 +364,13 @@ Config load_config(const std::filesystem::path &path) {
           "max_attempts", "max_response_bytes"},
          "llm");
     config.llm.enabled = get(llm, "enabled", false);
+    // The configured level is the local preference. External analysis always uses strict.
+    if (config.llm.enabled) {
+        if (config.redaction_level == "basic" || config.redaction_level == "off")
+            config.redaction_level = "strict";
+        if (config.redaction_hmac_key_file.empty())
+            config.redaction_hmac_key_file = "/etc/logsentry/redaction.key";
+    }
     config.llm.endpoint = get(llm, "endpoint", std::string());
     config.llm.model = get(llm, "model", std::string());
     config.llm.credential_file = get(llm, "credential_file", std::string());

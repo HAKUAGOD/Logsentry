@@ -26,14 +26,16 @@ while test "$round" -le "$rounds"; do
   if test "$round" -eq 1; then
     systemctl stop logsentry-notify.timer logsentry-notify.service
     config=/etc/logsentry/config.yaml
+    redaction_before=$(sha256sum /etc/logsentry/redaction.key)
     before=$(sha256sum "$config")
     if printf 'http://example.invalid/v1\nmodel\ninvalid\n' | logsentryctl setup ai; then exit 1; fi
     test "$before" = "$(sha256sum "$config")"
     test ! -s /etc/logsentry/llm.key
-    test ! -s /etc/logsentry/redaction.key
+    test "$redaction_before" = "$(sha256sum /etc/logsentry/redaction.key)"
     printf 'https://example.invalid/v1/\nmodel\ntest-only\n' | logsentryctl setup ai
     grep -qF 'https://example.invalid/v1/chat/completions' "$config"
     test -s /etc/logsentry/redaction.key
+    test "$redaction_before" = "$(sha256sum /etc/logsentry/redaction.key)"
     before=$(sha256sum "$config")
     if printf '123456789\ninvalid\n' | logsentryctl setup telegram; then exit 1; fi
     test "$before" = "$(sha256sum "$config")"

@@ -768,6 +768,31 @@ int main() {
         CHECK(unified_gateway.administrators.size() == 1 &&
               unified_gateway.administrators.front() == 1);
 #endif
+        {
+            const auto manual = tmp / "manual-ai.yaml";
+            auto load = [&](const std::string &redaction) {
+                std::ofstream(manual) <<
+                    "schema_version: 1\npaths: {state_dir: /tmp/s, spool_dir: /tmp/p, report_dir: /tmp/r, "
+                    "lock_file: /tmp/l, prompt_dir: /tmp/m}\nsources: {journal: {enabled: true}}\n"
+                    "llm: {enabled: true, endpoint: https://api.example.com/v1/chat/completions, "
+                    "model: example, credential_file: /etc/logsentry/llm.key}\n" << redaction;
+                return logsentry::load_config(manual);
+            };
+            for (const auto &value : {"", "redaction: {level: basic, hmac_key_file: ''}",
+                                      "redaction: {level: off}", "redaction: {level: strict}"}) {
+                const auto ai = load(value);
+                CHECK(ai.redaction_level == "strict");
+                CHECK(ai.redaction_hmac_key_file == "/etc/logsentry/redaction.key");
+            }
+            const auto custom = load("redaction: {level: basic, hmac_key_file: /etc/logsentry/custom.key}");
+            CHECK(custom.redaction_level == "strict" && custom.redaction_hmac_key_file == "/etc/logsentry/custom.key");
+            for (const auto &value : {"redaction: {level: unknown}",
+                                      "redaction: {level: basic, hmac_key_file: /tmp/not-allowed}"}) {
+                bool rejected = false;
+                try { load(value); } catch (const std::exception &) { rejected = true; }
+                CHECK(rejected);
+            }
+        }
         auto unsafe_inline = tmp / "unsafe-inline.yaml";
         {
             std::ofstream out(unsafe_inline);

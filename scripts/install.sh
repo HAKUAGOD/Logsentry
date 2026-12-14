@@ -77,7 +77,7 @@ for control_binary in logsentry-control logsentry-gatewayd logsentry-approvald \
   install -o root -g root -m 0755 "$build_path/$control_binary" "/usr/bin/$control_binary"
 done
 install -o root -g root -m 0755 "$root/scripts/logsentryctl" /usr/bin/logsentryctl
-test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry 2.4.0" || {
+test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry 2.4.1" || {
   echo 'installed binary version mismatch; rebuild from the current source tree' >&2
   exit 1
 }
@@ -180,6 +180,7 @@ for credential in llm.key redaction.key telegram.token; do
   chown root:"$credential_group" "/etc/logsentry/$credential"
   chmod 0440 "/etc/logsentry/$credential"
 done
+/usr/bin/logsentryctl init-redaction
 for migrated_credential in /etc/logsentry/telegram-*.token; do
   test -e "$migrated_credential" || continue
   test ! -L "$migrated_credential" || { echo "credential path must not be a symlink: $migrated_credential" >&2; exit 1; }

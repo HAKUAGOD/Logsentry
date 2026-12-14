@@ -34,7 +34,11 @@ sudo logsentryctl setup ai
 | 模型名称 | 填服务商提供的模型 ID |
 | API Key | 粘贴服务商提供的密钥，按回车 |
 
-向导会自动生成脱敏密钥。下次检查时，程序会把经过脱敏的日志摘要和样本发送到所填的 AI 服务。请确认你信任该服务。想立即试用，运行 `sudo logsentryctl run-now`。
+安装时会自动生成独立的脱敏密钥，向导会沿用它。下次检查时，程序会把经过脱敏的日志摘要和样本发送到所填的 AI 服务。请确认你信任该服务。想立即试用，运行 `sudo logsentryctl run-now`。
+
+**手动开启 AI** 时，在 `/etc/logsentry/config.yaml` 的 `llm` 下填写完整的 `endpoint`（含 `/chat/completions`）、`model` 和 `credential_file`，再把 `enabled` 改为 `true`。API Key 只放在凭据文件中。开启 AI 后实际使用 `strict`，无需手动同步修改 `redaction.level`。关闭 AI 后会恢复本地设置。
+
+旧版本出现 `external LLM requires strict redaction` 时，请将目标机器升级至 2.4.1 或更高版本再试。用 `sudo logsentryctl doctor` 查看实际生效的 `llm_enabled` 和 `redaction_level`。旧机器默认脱敏密钥为空时，可执行 `sudo logsentryctl init-redaction` 补齐，已有非空密钥不会被覆盖。自定义密钥路径仍需自行准备。
 
 ### 2. 用 Telegram 接收结果
 
@@ -212,7 +216,7 @@ nano rules.yaml
 sudo logsentryctl rules import rules.yaml
 ```
 
-导入会**整体替换**原规则，下次检查生效。删掉一项就是移除它，加入 `enabled: false` 可暂时停用。文件只写 `[]` 即清空全部模板、采样匹配和本地告警规则。要恢复备份，导入 `original.yaml`。配置中省略 `rules` 会恢复内置规则。外发前的隐私保护由 `redaction.level` 单独管理，只有纯本地使用时才能设为 `off`，启用 AI 必须用 `strict`。
+导入会**整体替换**原规则，下次检查生效。删掉一项就是移除它，加入 `enabled: false` 可暂时停用。文件只写 `[]` 即清空全部模板、采样匹配和本地告警规则。要恢复备份，导入 `original.yaml`。配置中省略 `rules` 会恢复内置规则。外发前的隐私保护由 `redaction.level` 单独管理，只有纯本地使用时才能设为 `off`，启用 AI 后自动使用 `strict`。
 
 以下是可按需合并进导出文件的例子。每行是一条规则，匹配表达式使用 RE2 写法。
 

@@ -7,6 +7,24 @@ config=/etc/logsentry/config.yaml
 command=${1:-help}
 test "$#" -eq 0 || shift
 
+ensure_redaction_key() (
+  key=/etc/logsentry/redaction.key
+  test "$(id -u)" = 0 || exit 1
+  exec 9</etc/logsentry
+  flock -w 10 9
+  if test -L "$key" || { test -e "$key" && ! test -f "$key"; }; then
+    echo '脱敏密钥必须是普通文件，未做修改。' >&2
+    exit 1
+  fi
+  test ! -s "$key" || exit 0
+  tmp=$(mktemp /etc/logsentry/.redaction.XXXXXX)
+  trap 'rm -f -- "$tmp"' EXIT
+  openssl rand -hex 32 >"$tmp"
+  chown root:logsentry "$tmp"
+  chmod 0440 "$tmp"
+  mv -T -- "$tmp" "$key"
+)
+
 help_text() {
   cat <<'EOF'
 LogSentry 管理工具 2.0.0
@@ -18,7 +36,7 @@ EOF
 case "$command" in
   help|-h|--help)
     cat <<'EOF'
-LogSentry 管理工具 2.4.0
+LogSentry 管理工具 2.4.1
 用法：logsentryctl <命令> [参数]
 命令：setup、start、add-log、run-now、schedule、status、validate、doctor、evidence、notify-test、uninstall、help、version
 首次配置：logsentryctl setup ai 或 logsentryctl setup telegram
@@ -35,6 +53,7 @@ LogSentry 管理工具 2.4.0
 证据查询：logsentryctl evidence RUN_ID EVIDENCE_ID
 EOF
     ;;
+  init-redaction) ensure_redaction_key ;;
   version) exec /usr/bin/logsentry version ;;
   doctor) exec /usr/bin/logsentry doctor "$config" ;;
   validate) exec /usr/bin/logsentry validate-config "$config" ;;
@@ -86,6 +105,7 @@ EOF
     chown root:logsentry-config "$config"
     chmod 0640 "$config"
     /usr/bin/logsentry validate-config "$config"
+    ensure_redaction_key
     systemctl enable --now logsentry.timer logsentry-notify.timer
     echo 'LogSentry started: audit timer and notification timer are active'
     ;;
@@ -115,6 +135,7 @@ EOF
     if test "$(id -u)" -eq 0; then
       test ! -L /run/logsentry || { echo 'runtime directory must not be a symlink: /run/logsentry' >&2; exit 1; }
       install -d -o logsentry -g logsentry -m 0750 /run/logsentry
+      ensure_redaction_key
       if ! output=$(runuser -u logsentry -- /usr/bin/logsentry run "$config" --force-full "$@" 2>&1); then
         echo 'run-now failed while running as logsentry' >&2
         printf '%s\n' "$output"

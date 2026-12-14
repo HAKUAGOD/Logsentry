@@ -740,6 +740,15 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
             }
             result.data = {{"journal", config.journal_enabled}, {"files", files}, {"count", config.files.size()}};
         } else if (command.action == "run_now" || command.action == "latest") {
+            // Code-only updates from older releases can leave an empty installer placeholder.
+            if (command.action == "run_now") {
+                const auto config = load_config(settings.logsentry_config);
+                const auto &key = config.redaction_hmac_key_file;
+                if (config.redaction_level == "strict" && key == "/etc/logsentry/redaction.key" &&
+                    (!fs::exists(key) || (fs::is_regular_file(fs::symlink_status(key)) && !fs::file_size(key))))
+                    run_fixed_program("/usr/bin/systemd-run",
+                        {"--quiet", "--wait", "--collect", "--", "/usr/bin/logsentryctl", "init-redaction"}, 20);
+            }
             result.data = json::parse(run_auditor(settings, command));
         } else if (command.action == "evidence") {
             const auto run_id = command.args.at("run_id").get<std::string>();

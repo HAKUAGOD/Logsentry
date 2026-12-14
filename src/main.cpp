@@ -159,9 +159,11 @@ void initial_setup(bool ai) {
     if (ai) {
         if (current.llm.enabled || !current.llm.endpoint.empty() || !current.llm.model.empty() ||
             !current.llm.credential_file.empty() ||
-            !current.redaction_hmac_key_file.empty() || !fs::is_regular_file(fs::symlink_status(hmac)) ||
-            fs::file_size(hmac))
+            (!current.redaction_hmac_key_file.empty() && current.redaction_hmac_key_file != hmac) ||
+            !fs::is_regular_file(fs::symlink_status(hmac)))
             throw std::runtime_error(manual);
+        if (fs::file_size(hmac) && logsentry::read_private_credential(hmac, "redaction HMAC key").size() < 32)
+            throw std::runtime_error("已有脱敏密钥过短，请检查 /etc/logsentry/redaction.key。");
         std::cerr << "开启后，脱敏后的日志摘要会发送给你指定的 AI 服务。\n";
         auto endpoint = prompt("HTTPS 接口地址（以 /v1 结尾或完整地址）：");
         while (!endpoint.empty() && endpoint.back() == '/')
@@ -212,7 +214,7 @@ void initial_setup(bool ai) {
         set_group(staged, "logsentry-config");
         fs::permissions(staged, static_cast<fs::perms>(0640));
         fs::copy_file(path, dir / (ai ? "config.before-ai.yaml" : "config.before-telegram.yaml"));
-        if (ai) {
+        if (ai && !fs::file_size(hmac)) {
             logsentry::atomic_write_text(hmac, generated_hmac_key() + "\n", 0440);
             set_group(hmac, "logsentry");
         }
@@ -340,14 +342,15 @@ void migrate_config(const std::filesystem::path &input_path,
         }
         if (!redaction || !redaction["level"] || redaction["level"].as<std::string>() != "strict")
             redaction["level"] = "strict";
-        if (!redaction["hmac_key_file"]) {
+        if (!redaction["hmac_key_file"] || redaction["hmac_key_file"].as<std::string>().empty()) {
             const auto key_path = credential_dir / "redaction.key";
             std::error_code error;
             const auto key_status = std::filesystem::symlink_status(key_path, error);
-            if (error)
+            if (error && error != std::errc::no_such_file_or_directory)
                 throw std::runtime_error("cannot inspect migration HMAC key path");
-            if (key_status.type() == std::filesystem::file_type::not_found)
-                write_migration_secret(key_path, generated_hmac_key());
+            if (key_status.type() == std::filesystem::file_type::not_found ||
+                (std::filesystem::is_regular_file(key_status) && !std::filesystem::file_size(key_path)))
+                logsentry::atomic_write_text(key_path, generated_hmac_key() + "\n", 0440);
             else
                 logsentry::read_private_credential(key_path, "existing redaction HMAC key");
             redaction["hmac_key_file"] = "/etc/logsentry/redaction.key";
@@ -512,6 +515,8 @@ int main(int argc, char **argv) {
             const auto config = logsentry::load_config(argv[2]);
             logsentry::json result{{"status", "ok"},
                                    {"version", LOGSENTRY_VERSION},
+                                   {"llm_enabled", config.llm.enabled},
+                                   {"redaction_level", config.redaction_level},
                                    {"config", argv[2]},
                                    {"state_dir", config.state_dir.string()},
                                    {"report_dir", config.report_dir.string()},

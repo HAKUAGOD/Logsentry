@@ -67,11 +67,11 @@ runtime:
 
 # 日志发送给外部 LLM 前的脱敏策略。
 redaction:
-  # 可选 off、basic、strict；生产环境建议 basic 或 strict。
+  # 本地可选 off、basic、strict。启用 LLM 后自动使用 strict。
   level: basic
-  # strict 模式必须使用 root-owned 私有文件中的稳定 HMAC 密钥。
+  # 启用 LLM 时留空即可使用安装程序生成的 /etc/logsentry/redaction.key。
   hmac_key_file: ""
-  # strict 模式示例：取消注释并创建 root:root 0400 或 root:logsentry 0440 文件。
+  # 纯本地选择 strict 时须填写密钥路径。自定义文件应由 root 持有，logsentry 组可读，权限 0440。
   # hmac_key_file: /etc/logsentry/redaction.key
 
 # OpenAI Chat Completions 兼容 LLM。
