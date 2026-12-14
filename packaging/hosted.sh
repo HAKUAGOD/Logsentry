@@ -88,9 +88,18 @@ case "$1" in
     sudo mkdir rootfs/work
     sudo cp -r CMakeLists.txt config scripts systemd prompts packaging dist bridge.tar.gz rootfs/work/
     printf '%s\n' "$BUNDLE" | sudo tee rootfs/work/job.json >/dev/null
+    # systemd.unit= selects the boot target, not the oneshot service itself.
+    sudo tee rootfs/etc/systemd/system/logsentry-drill.target >/dev/null <<EOF
+[Unit]
+Description=Boot isolated LogSentry release check
+Requires=logsentry-drill.service
+After=logsentry-drill.service
+EOF
+    sudo ln -sfn logsentry-drill.target rootfs/etc/systemd/system/default.target
     sudo tee rootfs/etc/systemd/system/logsentry-drill.service >/dev/null <<EOF
 [Unit]
 Description=Isolated LogSentry release test
+FailureAction=poweroff
 [Service]
 Type=oneshot
 WorkingDirectory=/work
@@ -105,12 +114,12 @@ EOF
     sudo timeout 540 qemu-system-x86_64 -nodefaults -display none -serial stdio -no-reboot \
       -machine accel=kvm:tcg -cpu Nehalem -smp 2 -m 2048 -nic none \
       -drive file=system.img,format=raw,if=virtio -kernel "$kernel" -initrd "$initrd" \
-      -append 'root=/dev/vda rw console=ttyS0 panic=-1 systemd.unit=logsentry-drill.service'
+      -append 'root=/dev/vda rw console=ttyS0 panic=-1 systemd.unit=logsentry-drill.target'
     sudo debugfs -R 'cat /passed.json' system.img >"$PLATFORM.$TIER.json"
     jq -e '.passed | length == 5' "$PLATFORM.$TIER.json"
     ;;
   guest)
-    test "$(cat /proc/1/comm)" = systemd && grep -qw systemd.unit=logsentry-drill.service /proc/cmdline
+    test "$(cat /proc/1/comm)" = systemd && grep -qw systemd.unit=logsentry-drill.target /proc/cmdline
     trap 'systemctl poweroff --no-block' EXIT
     mkdir bridge
     tar -xf bridge.tar.gz -C bridge

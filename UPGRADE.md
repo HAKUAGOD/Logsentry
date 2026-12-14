@@ -32,16 +32,16 @@ logsentryctl update-status
 
 ## 发布环境与签名目录
 
-工作流 `.github/workflows/release.yml` 仅在 `HAKUAGOD/Logsentry` 的受保护 main 上运行。外部设施需要单独部署。推送和定时任务唤醒账本，每次按拓扑登记缺失 SHA，领取一个两小时租约。基点应是首个包含这套打包工具的提交。手动输入 `rebuild` 可为已登记的 SHA 新开代次。非快进、重用不同内容或缺失测试会阻止发布。
+工作流 `.github/workflows/release.yml` 只在公开仓库 `HAKUAGOD/Logsentry` 启动验证和发布。验证分支 `hakua/bundle-release` 只在临时账本上验证本次提交，无发布权限；推送到 `main` 或定时任务则按拓扑登记缺失 SHA，一次领取一个两小时租约。设置仓库变量 `LOGSENTRY_BASE_SHA` 为首次接入工作流的完整 main 提交号；创建账本后不可修改。手动输入 `rebuild` 可为已登记的 SHA 新开代次。非快进、同一标识对应不同内容或缺失测试会阻止发布。
 
 首次领取租约时，账本把最近三个已登记发布且属于目标祖先的提交写入 `upgrade_from`，重打包时也计入同一提交。重试沿用这份列表。晋升前须确认生产机器的来源都在列表内，落后较多时先安排经过批准的过渡版本。版本和代次相同但内容变动时，保留原记录并新开代次。
 
 | 环节 | 运维准备 |
 |---|---|
-| 登记 | `logsentry-ledger` 专用持久 runner，保存 `/var/lib/logsentry-release/ledger.db`。设置 `LOGSENTRY_BASE_SHA`，保护 `release-ledger` 环境。 |
-| 构建 | 为 Debian 13、Ubuntu 22.04、24.04 和 26.04 各准备一次性 amd64 runner，标签见工作流。用 `LOGSENTRY_BUILD_IMAGES` JSON 映射平台名到锁定系统镜像、仓库快照和工具链的标识，与镜像的 `/etc/logsentry-build-image` 一致。准备 jq、binutils、dpkg-dev、固定 Go 工具链及下文编译依赖。 |
-| 验收 | 每个平台各提供 minimum、patched 两套可销毁 systemd VM，预装运行依赖、测试用桥接槽及活动 broker，禁用生产凭据。由镜像预置 `/run/logsentry-release-test`，内容为平台名、冒号和档位。演练会切入测试包再恢复原槽。 |
-| 上传 | 保护 `release-upload` 环境，打开 GitHub 不可变发布。仅上传作业持有写权限，按草稿回读、公开预发行、匿名复取的顺序核验十个文件的包、SBOM、验证记录和清单。 |
+| 登记 | GitHub 托管的 Ubuntu 24.04 作业读取 `release-ledger` 独立数据分支上的 `ledger.db`。上传作业用普通快进推进账本；即使构建或验收失败也会记录租约，不上传失败制品。授权工作流写入该数据分支，不要将其合入 main。 |
+| 构建 | 在 GitHub 托管的 Ubuntu 24.04 上分别启动 Debian 13、Ubuntu 22.04、24.04 和 26.04 的 amd64 容器。镜像摘要和最低软件源快照见 `packaging/hosted.sh`。主程序、运行依赖清单和测试用的桥接槽在隔离环境中生成；独立 Go 作业执行测试、静态检查和编译。 |
+| 验收 | 每个平台分别以 minimum（固定快照）和 patched（当前补丁）准备精简运行系统。托管作业通过 QEMU 启动无外网的 systemd 虚拟机，不安装编译器；在 VM 中检查加载、配置、控制服务、升级及恢复，并汇总八份证据。桥接槽只用于演练，不是实际历史版本或正式引导发行物。 |
+| 上传 | 保护 `release-upload` 环境并启用不可变发布。仅 main 上传作业持有写权限；只有 Go 核验、四个平台构建、八台 VM 与证据汇总全部通过后，才上传四份代码包、四份软件清单、四份验证记录和总清单。先校验草稿，再公开为预发布并匿名复取；签名服务接入前止于此，不进入稳定通道。 |
 | 签名 | 保护 `release-candidate` 环境，配置 `LOGSENTRY_SIGNER_ORIGIN` 为独立 HTTPS 签名服务的源。服务验证 GitHub OIDC 的受众、仓库、main、工作流、运行和环境，并复核不可变发布。接口 `POST /v1/candidate` 接收原始清单，返回 `path`、`sha256` 和正整数 `selection`。此权限只登记候选。 |
 
 元数据分支名为 `update-metadata`，使用 TUF 一致快照和 SHA-256 前缀目标。根与顶层 targets 各用独立的离线 Ed25519 2/3。顶层只委派下表四个同名角色，各角色密钥相互独立。根逐代轮换并满足新旧门限。先更新 `targets/` 下的目标和 `metadata/` 下版本化元数据，再发 snapshot 和 timestamp。snapshot 最长 24 小时，timestamp 每 15 分钟轮签、最长一小时。机器必须时钟同步。

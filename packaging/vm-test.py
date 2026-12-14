@@ -15,7 +15,7 @@ import switch as s
 
 
 def provision(db, os_id):
-    require("systemd.unit=logsentry-drill.service" in Path("/proc/cmdline").read_text().split())
+    require("systemd.unit=logsentry-drill.target" in Path("/proc/cmdline").read_text().split())
     require(not s.CURRENT.exists() and not s.GATE.exists())
     identity = b.decode(s.run("logsentry", "--build-identity"))
     require(identity["sha"] == "local" and identity["recipe"] == identity["build_seq"] == 0)
