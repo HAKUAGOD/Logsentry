@@ -1,0 +1,14 @@
+[Unit]
+Description=Resolve interrupted LogSentry slot switch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/logsentry-update/switch.py recover
+TimeoutStartSec=240
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

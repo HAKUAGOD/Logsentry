@@ -46,6 +46,7 @@ LogSentry 管理工具 2.4.3
 接入网关：logsentryctl setup join 接入包路径
 显示动态码二维码：logsentryctl setup qr
 查看本机审计日志：logsentryctl logs [任务编号]
+查看更新进度：logsentryctl update-status
 立即检查：logsentryctl run-now [fast|balanced|deep] [来源名]
 定时任务：logsentryctl schedule add 名称 hourly|daily|weekly|monthly fast|balanced|deep [来源名]
 列出或删除任务：logsentryctl schedule list 或 logsentryctl schedule remove 名称
@@ -56,6 +57,7 @@ EOF
     ;;
   init-redaction) ensure_redaction_key ;;
   version) exec /usr/bin/logsentry version ;;
+  update-status) exec /opt/logsentry/admin/update-node.py status ;;
   doctor) exec /usr/bin/logsentry doctor "$config" ;;
   validate) exec /usr/bin/logsentry validate-config "$config" ;;
   logs)

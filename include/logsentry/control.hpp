@@ -84,7 +84,8 @@ class ReplayGuard {
 // root-owned replay record into a second executable command.  The JSON
 // ReplayGuard above remains for compatibility with pre-control installations.
 bool accept_sqlite_replay(const std::filesystem::path &, const std::string &command_id,
-                          const std::string &nonce, const std::string &namespace_name = "commands");
+                          const std::string &nonce, const std::string &namespace_name = "commands",
+                          const Command *bundle = nullptr);
 
 json read_json_file(const std::filesystem::path &, std::size_t max_bytes = max_message_bytes);
 void write_json_file(const std::filesystem::path &, const json &, unsigned mode = 0600);

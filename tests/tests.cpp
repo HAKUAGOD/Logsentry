@@ -650,16 +650,54 @@ int main() {
             CHECK(!rejected_command(sources));
             auto update = logsentry::control::make_command("node-1", "update",
                 {{"commit", std::string(40, 'a')}, {"node_key_id", "0123456789abcdef"}}, "123", "totp");
+            CHECK(rejected_command(update));
+            update.action = "update_bundle";
+            update.parent_id = logsentry::control::new_id();
+            const auto hash = std::string(64, 'a');
+            const logsentry::json source = {{"sha", std::string(40, 'a')}, {"version", "2.4.3"},
+                {"build_seq", 1u}, {"recipe", 1u}, {"manifest_sha256", hash}, {"package_sha256", hash}};
+            auto target = source;
+            target.erase("package_sha256");
+            target.update({{"recipe", 2u}, {"manifest_sha256", std::string(64, 'b')}, {"selection", 7u},
+                           {"channel", "stable"}, {"permit_sha256", ""}});
+            update.args = {{"node_key_id", "0123456789abcdef"}, {"platform", "debian-13-amd64"},
+                           {"fingerprint", hash}, {"package_sha256", hash}, {"wave", 1u},
+                           {"window_start", update.issued_at}, {"window_end", update.expires_at},
+                           {"source", source}, {"target", target}};
             CHECK(!rejected_command(update));
-            update.parent_id = "batch";
-            CHECK(!rejected_command(update));
+            for (auto field : {"source", "target", "node_key_id", "platform", "package_sha256", "wave",
+                               "window_start", "window_end", "fingerprint"}) {
+                auto broken = update;
+                broken.args.erase(field);
+                CHECK(rejected_command(broken));
+            }
+            for (auto field : {"sha", "version", "build_seq", "recipe", "channel", "manifest_sha256",
+                               "permit_sha256", "selection"}) {
+                auto broken = update;
+                broken.args["target"].erase(field);
+                CHECK(rejected_command(broken));
+            }
             update.approval_level = "none";
             CHECK(rejected_command(update));
             update.approval_level = "totp";
             update.args["url"] = "https://example.invalid/";
             CHECK(rejected_command(update));
             update.args.erase("url");
-            update.args["commit"] = "short";
+            update.args["target"]["version"] = "2.3.99";
+            CHECK(rejected_command(update));
+            update.args["target"]["version"] = "2.4.3";
+            update.args["target"]["build_seq"] = 2u;
+            CHECK(rejected_command(update));
+            update.args["target"]["build_seq"] = 1u;
+            update.args["target"]["recipe"] = 1u;
+            CHECK(rejected_command(update));
+            update.args["source"]["recipe"] = 2u;
+            CHECK(rejected_command(update));
+            update.args["target"]["channel"] = "rollback/" + std::string(64, 'b') + "/" + std::string(32, 'f');
+            CHECK(rejected_command(update));
+            update.args["target"]["permit_sha256"] = hash;
+            CHECK(!rejected_command(update));
+            update.args["target"]["channel"] = "stable";
             CHECK(rejected_command(update));
             sources.args["page"] = 0u;
             CHECK(rejected_command(sources));

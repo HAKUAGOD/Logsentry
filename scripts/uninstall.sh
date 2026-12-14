@@ -15,6 +15,14 @@ test "$(id -u)" -eq 0 || { echo "must run as root" >&2; exit 1; }
 paths="/usr/bin/logsentry /usr/bin/logsentryctl /usr/bin/logsentry-control \
 /usr/bin/logsentry-gatewayd /usr/bin/logsentry-approvald /usr/bin/logsentry-control-agent \
 /usr/bin/logsentry-control-broker /usr/libexec/logsentry-tg-controller \
+/usr/libexec/logsentry-update \
+/etc/systemd/system/logsentry-update@.service \
+/etc/systemd/system/logsentry-update-recover.service \
+/etc/systemd/system/logsentry-prefetch.service \
+/etc/systemd/system/logsentry-prefetch.timer \
+/etc/systemd/system/multi-user.target.wants/logsentry-update-recover.service \
+/etc/systemd/system/timers.target.wants/logsentry-prefetch.timer \
+/var/lib/logsentry-fetch \
 /usr/share/logsentry /opt/logsentry /opt/logsentry/admin \
 /etc/systemd/system/logsentry.service /etc/systemd/system/logsentry.timer \
 /etc/systemd/system/logsentry.timer.d \
@@ -32,7 +40,7 @@ paths="/usr/bin/logsentry /usr/bin/logsentryctl /usr/bin/logsentry-control \
 /run/logsentry /run/logsentry-control /run/logsentry-gateway"
 if test "$purge" -eq 1; then
   paths="$paths /etc/logsentry /var/lib/logsentry /var/log/logsentry \
-    /var/lib/logsentry-control /var/lib/logsentry-approval /var/lib/logsentry-gateway"
+    /var/lib/logsentry-control /var/lib/logsentry-approval /var/lib/logsentry-gateway /var/lib/logsentry-update"
   test "$confirmed" -eq 1 || test "$dry" -eq 1 || { echo "--purge requires --yes or --dry-run" >&2; exit 2; }
 fi
 printf '%s\n' "$paths"
@@ -44,6 +52,7 @@ for timer in /etc/systemd/system/logsentry-job-*.timer; do
   systemctl stop "$unit.service" || true
   rm -f -- "$timer" "/etc/systemd/system/$unit.service"
 done
+systemctl disable --now logsentry-prefetch.timer logsentry-prefetch.service logsentry-update-recover.service 2>/dev/null || true
 systemctl disable --now logsentry.service logsentry.timer logsentry-notify.service logsentry-notify.timer \
   logsentry-control-broker.service logsentry-control-broker.socket logsentry-control-agent.service \
   logsentry-approvald.service logsentry-gatewayd.service \
@@ -53,6 +62,14 @@ for path in $paths; do
     /usr/bin/logsentry|/usr/bin/logsentryctl|/usr/bin/logsentry-control|\
     /usr/bin/logsentry-gatewayd|/usr/bin/logsentry-approvald|/usr/bin/logsentry-control-agent|\
     /usr/bin/logsentry-control-broker|/usr/libexec/logsentry-tg-controller|\
+    /usr/libexec/logsentry-update|\
+    /etc/systemd/system/logsentry-update@.service|\
+    /etc/systemd/system/logsentry-update-recover.service|\
+    /etc/systemd/system/logsentry-prefetch.service|\
+    /etc/systemd/system/logsentry-prefetch.timer|\
+    /etc/systemd/system/multi-user.target.wants/logsentry-update-recover.service|\
+    /etc/systemd/system/timers.target.wants/logsentry-prefetch.timer|\
+    /var/lib/logsentry-fetch|\
     /usr/share/logsentry|/opt/logsentry|/opt/logsentry/admin|\
     /etc/systemd/system/logsentry.service|/etc/systemd/system/logsentry.timer|\
     /etc/systemd/system/logsentry.timer.d|\
@@ -68,7 +85,7 @@ for path in $paths; do
     /etc/systemd/system/timers.target.wants/logsentry.timer|\
     /etc/systemd/system/timers.target.wants/logsentry-notify.timer|\
     /run/logsentry|/run/logsentry-control|/run/logsentry-gateway|\
-    /etc/logsentry|/var/lib/logsentry|/var/log/logsentry|/var/lib/logsentry-control|/var/lib/logsentry-approval|/var/lib/logsentry-gateway) rm -rf -- "$path" ;;
+    /etc/logsentry|/var/lib/logsentry|/var/log/logsentry|/var/lib/logsentry-control|/var/lib/logsentry-approval|/var/lib/logsentry-gateway|/var/lib/logsentry-update) rm -rf -- "$path" ;;
     *) echo "refusing unexpected path" >&2; exit 1 ;;
   esac
 done
@@ -81,12 +98,12 @@ if test "$purge" -eq 1; then
     groupdel logsentry || { echo "failed to remove logsentry group" >&2; exit 1; }
   fi
   # Gateway belongs to approval and control, and approval belongs to control.
-  for account in logsentry-gateway logsentry-approval logsentry-control; do
+  for account in logsentry-gateway logsentry-approval logsentry-control logsentry-fetch; do
     if getent passwd "$account" >/dev/null; then
       userdel "$account" || { echo "failed to remove $account user" >&2; exit 1; }
     fi
   done
-  for group in logsentry-control logsentry-approval logsentry-gateway logsentry-config logsentry-telegram; do
+  for group in logsentry-control logsentry-approval logsentry-gateway logsentry-config logsentry-telegram logsentry-fetch; do
     if getent group "$group" >/dev/null; then
       groupdel "$group" || { echo "failed to remove $group group" >&2; exit 1; }
     fi

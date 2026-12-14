@@ -1,3 +1,4 @@
+#include "logsentry/build.hpp"
 #include "logsentry/config.hpp"
 #include "logsentry/control.hpp"
 #include "logsentry/control_daemons.hpp"
@@ -742,6 +743,8 @@ bool valid_totp(const fs::path &secret_file, const std::string &code) {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (logsentry::print_build_identity(argc, argv))
+        return 0;
     try {
         if (argc < 2) {
             std::cerr << "usage: logsentry-control <keygen|gateway-register|gateway-revoke|broker|agent|approval> ...\n";

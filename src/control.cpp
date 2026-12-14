@@ -15,6 +15,7 @@
 #include <limits>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -369,15 +370,60 @@ void validate_management(const Command &command) {
     }
 }
 
+void validate_bundle(const Command &cmd) {
+    const auto &a = cmd.args;
+    const auto &src = a.at("source");
+    const auto &dst = a.at("target");
+    const auto hex = [](const std::string &v, size_t n) {
+        return is_hex(v, n) && v.find_first_not_of("0123456789abcdef") == std::string::npos;
+    };
+    const auto positive = [](const json &v) {
+        return v.is_number_unsigned() && v > 0 && v <= 9007199254740991ULL;
+    };
+    static const std::regex version(R"((0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2})");
+    const auto identity = [&](const json &v) {
+        return v.is_object() && hex(v.value("sha", ""), 40) && hex(v.value("manifest_sha256", ""), 64) &&
+               positive(v.at("build_seq")) && positive(v.at("recipe")) && v.at("recipe") < 1000000000 &&
+               std::regex_match(v.value("version", ""), version);
+    };
+    static const std::set<std::string> platforms{"debian-13-amd64", "ubuntu-22.04-amd64",
+                                                "ubuntu-24.04-amd64", "ubuntu-26.04-amd64"};
+    if (cmd.approval_level != "totp" || !hex(cmd.parent_id, 32) || !hex(cmd.command_id, 32) ||
+        a.size() != 9 || !hex(a.value("node_key_id", ""), 16) || !hex(a.value("fingerprint", ""), 64) ||
+        !platforms.count(a.value("platform", "")) || !hex(a.value("package_sha256", ""), 64) ||
+        !positive(a.at("wave")) || a.at("wave") > 51 || a.at("window_start") != cmd.issued_at ||
+        a.at("window_end") != cmd.expires_at || !identity(src) || !identity(dst) || src.size() != 6 ||
+        !hex(src.value("package_sha256", ""), 64) || dst.size() != 8 || !positive(dst.at("selection")) ||
+        src.at("manifest_sha256") == dst.at("manifest_sha256"))
+        throw std::runtime_error("invalid bundle approval");
+    const auto channel = dst.at("channel").get<std::string>();
+    const auto permit = dst.at("permit_sha256").get<std::string>();
+    const auto candidate = "candidate/" + dst.value("sha", "") + "/b" +
+                           dst.at("build_seq").dump() + "-r" + dst.at("recipe").dump();
+    const auto rollback = "rollback/" + dst.value("manifest_sha256", "") + "/";
+    const auto from = std::make_pair(src.at("build_seq"), src.at("recipe"));
+    const auto to = std::make_pair(dst.at("build_seq"), dst.at("recipe"));
+    const auto semver = [](const json &v) {
+        std::istringstream in(v.value("version", ""));
+        std::array<unsigned, 3> parts{};
+        char dot;
+        in >> parts[0] >> dot >> parts[1] >> dot >> parts[2];
+        return parts;
+    };
+    if ((from.first == to.first) != (src.at("sha") == dst.at("sha")) ||
+        !((to > from && semver(dst) >= semver(src) &&
+           (channel == "stable" || channel == candidate) && permit.empty()) ||
+          (to < from && channel.rfind(rollback, 0) == 0 && hex(channel.substr(rollback.size()), 32) &&
+           hex(permit, 64))))
+        throw std::runtime_error("invalid bundle channel or direction");
+}
+
 void validate_action_args(const Command &command) {
     if (command.action == "jobs" || command.action == "change_job" ||
         command.action == "rules" || command.action == "change_rules")
         return validate_management(command);
-    if (command.action == "update") {
-        if (command.approval_level != "totp" || command.args.size() != 2 ||
-            !is_hex(command.args.value("commit", ""), 40) ||
-            !is_hex(command.args.value("node_key_id", ""), 16))
-            throw std::runtime_error("update requires an approved package, node identity and TOTP");
+    if (command.action == "update_bundle") {
+        validate_bundle(command);
     } else if (command.action == "remove") {
         if (command.approval_level != "totp" || !command.parent_id.empty() ||
             command.args.size() != 1 || !is_hex(command.args.value("fingerprint", ""), 64))
@@ -477,7 +523,7 @@ void check_common(const Command &command) {
     const auto issued = parse_time(command.issued_at);
     const auto expires = parse_time(command.expires_at);
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    if (expires <= issued || expires - issued > (command.server_id == "_gateway" && command.action == "update" ? 4500 : 600) || issued > now + 60 || expires < now)
+    if (expires <= issued || expires - issued > (command.server_id == "_gateway" && command.action == "update_bundle" ? 4500 : 600) || issued > now + 60 || expires < now)
         throw std::runtime_error("control command is expired or has an invalid lifetime");
     if (command.approval_level != "none" && command.approval_level != "totp")
         throw std::runtime_error("unknown control approval level");
@@ -650,7 +696,7 @@ void validate_command_shape(const Command &command, const std::string &expected_
     if (command.server_id != expected_server || command.signature.empty())
         throw std::runtime_error("control command target or signature is invalid");
     const std::set<std::string> actions{"status", "run_now", "latest", "uninstall", "evidence", "notification_test",
-                                       "schedule", "config_patch", "remove", "addlog", "sources", "update",
+                                       "schedule", "config_patch", "remove", "addlog", "sources", "update_bundle",
                                        "jobs", "change_job", "rules", "change_rules"};
     if (!actions.count(command.action) && !is_log_edit(command.action))
         throw std::runtime_error("control action is not allowlisted");
@@ -675,12 +721,12 @@ void validate_unsigned_command_shape(const Command &command) {
     const auto issued = parse_time(command.issued_at);
     const auto expires = parse_time(command.expires_at);
     const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    if (expires <= issued || expires - issued > (command.server_id == "_gateway" && command.action == "update" ? 4500 : 600) || issued > now + 60 || expires < now)
+    if (expires <= issued || expires - issued > (command.server_id == "_gateway" && command.action == "update_bundle" ? 4500 : 600) || issued > now + 60 || expires < now)
         throw std::runtime_error("unsigned control command is expired or has an invalid lifetime");
     if (command.approval_level != "none" && command.approval_level != "totp")
         throw std::runtime_error("unsigned control approval level is invalid");
     const std::set<std::string> actions{"status", "run_now", "latest", "uninstall", "evidence", "notification_test",
-                                       "schedule", "config_patch", "remove", "addlog", "sources", "update",
+                                       "schedule", "config_patch", "remove", "addlog", "sources", "update_bundle",
                                        "jobs", "change_job", "rules", "change_rules"};
     if (!actions.count(command.action) && !is_log_edit(command.action))
         throw std::runtime_error("unsigned control action is not allowlisted");
@@ -727,10 +773,12 @@ bool ReplayGuard::accept(const std::string &command_id, const std::string &nonce
 }
 
 bool accept_sqlite_replay(const std::filesystem::path &path, const std::string &command_id,
-                          const std::string &nonce, const std::string &namespace_name) {
+                          const std::string &nonce, const std::string &namespace_name,
+                          const Command *bundle) {
     if (command_id.empty() || nonce.empty() || namespace_name.empty() || namespace_name.size() > 64)
         return false;
 #ifdef _WIN32
+    if (bundle) return false;
     ReplayGuard fallback(path.string() + ".json");
     return fallback.accept(command_id, nonce);
 #else
@@ -777,6 +825,26 @@ bool accept_sqlite_replay(const std::filesystem::path &path, const std::string &
                                                  std::chrono::system_clock::now())));
             accepted = sqlite3_step(insert) == SQLITE_DONE;
             sqlite3_finalize(insert);
+        }
+        if (bundle && (accepted || duplicate)) {
+            const auto payload = json(*bundle).dump();
+            if (sqlite3_exec(database, "CREATE TABLE IF NOT EXISTS bundle_queue("
+                "id TEXT PRIMARY KEY,payload TEXT NOT NULL,received INTEGER NOT NULL,acked INTEGER DEFAULT 0)",
+                nullptr, nullptr, nullptr) != SQLITE_OK)
+                throw std::runtime_error("cannot initialize bundle queue");
+            sqlite3_stmt *st = nullptr;
+            const auto sql = accepted ?
+                "INSERT INTO bundle_queue(id,payload,received) VALUES(?1,?2,strftime('%s','now'))" :
+                "SELECT 1 FROM bundle_queue WHERE id=?1 AND payload=?2 AND received>=strftime('%s','now')-30";
+            if (sqlite3_prepare_v2(database, sql, -1, &st, nullptr) != SQLITE_OK)
+                throw std::runtime_error("cannot prepare bundle queue");
+            sqlite3_bind_text(st, 1, command_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, payload.c_str(), -1, SQLITE_TRANSIENT);
+            const bool stored = sqlite3_step(st) == (accepted ? SQLITE_DONE : SQLITE_ROW);
+            sqlite3_finalize(st);
+            if (!stored)
+                throw std::runtime_error("bundle command conflict or expired acknowledgement");
+            accepted = true;
         }
         sqlite3_exec(database, "DELETE FROM replay WHERE scope = 'commands' AND seen_at < strftime('%s','now') - 86400",
                      nullptr, nullptr, nullptr);

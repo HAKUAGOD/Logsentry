@@ -1,6 +1,19 @@
 cmake_minimum_required(VERSION 3.20)
 project(logsentry VERSION 2.4.3 LANGUAGES CXX)
 set(LOGSENTRY_BUILD_ID "local" CACHE STRING "Source commit")
+set(LOGSENTRY_BUILD_SEQ "0" CACHE STRING "Main commit sequence")
+set(LOGSENTRY_RECIPE "0" CACHE STRING "Packaging recipe generation")
+if(NOT LOGSENTRY_BUILD_ID STREQUAL "local")
+  string(LENGTH "${LOGSENTRY_BUILD_ID}" sha_length)
+  if(NOT sha_length EQUAL 40 OR NOT LOGSENTRY_BUILD_ID MATCHES "^[a-f0-9]+$")
+    message(FATAL_ERROR "LOGSENTRY_BUILD_ID must be a full lowercase commit")
+  endif()
+endif()
+foreach(value LOGSENTRY_BUILD_SEQ LOGSENTRY_RECIPE)
+  if(NOT "${${value}}" MATCHES "^(0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "Invalid ${value}")
+  endif()
+endforeach()
 find_package(yaml-cpp REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -47,8 +60,10 @@ add_library(logsentry_core
     src/control_daemons.cpp
 )
 target_include_directories(logsentry_core PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-set_property(SOURCE src/main.cpp src/control_daemons.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-    LOGSENTRY_VERSION="${PROJECT_VERSION}" LOGSENTRY_BUILD_ID="${LOGSENTRY_BUILD_ID}")
+set_property(SOURCE src/main.cpp src/control_daemons.cpp src/control_main.cpp src/agent_main.cpp
+    src/approval_main.cpp src/broker_main.cpp src/gateway_main.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    LOGSENTRY_VERSION="${PROJECT_VERSION}" LOGSENTRY_BUILD_ID="${LOGSENTRY_BUILD_ID}"
+    LOGSENTRY_BUILD_SEQ=${LOGSENTRY_BUILD_SEQ} LOGSENTRY_RECIPE=${LOGSENTRY_RECIPE})
 target_link_libraries(logsentry_core PUBLIC yaml-cpp ZLIB::ZLIB CURL::libcurl OpenSSL::Crypto OpenSSL::SSL PkgConfig::SYSTEMD PkgConfig::RE2 ${LOGSENTRY_SQLITE_LIB})
 target_compile_options(logsentry_core PRIVATE -Wall -Wextra -Wpedantic -Wformat=2 -fstack-protector-strong)
 target_compile_definitions(logsentry_core PRIVATE $<$<CONFIG:Release>:_FORTIFY_SOURCE=2>)

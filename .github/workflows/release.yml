@@ -1,0 +1,219 @@
+name: LogSentry bundle release
+on:
+  push:
+    branches: [main, 'hakua/bundle-release']
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Full SHA to repackage with a new recipe
+        type: string
+        required: false
+
+permissions:
+  contents: read
+concurrency:
+  group: bundle-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ledger:
+    if: github.repository == 'HAKUAGOD/Logsentry'
+    runs-on: ubuntu-24.04
+    outputs:
+      bundle: ${{ steps.allocate.outputs.bundle }}
+      parent: ${{ steps.allocate.outputs.parent }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: allocate
+        env:
+          BASE: ${{ vars.LOGSENTRY_BASE_SHA }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -eu
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            python3 -IB packaging/release.py plan ledger.db "$GITHUB_SHA" "$GITHUB_SHA" '' >> "$GITHUB_OUTPUT"
+            exit
+          fi
+          if git show-ref --verify --quiet refs/remotes/origin/release-ledger; then
+            parent=$(git rev-parse origin/release-ledger)
+            git show "$parent:ledger.db" > ledger.db
+            echo "parent=$parent" >> "$GITHUB_OUTPUT"
+          else
+            test "$BASE" = "$GITHUB_SHA"
+          fi
+          python3 -IB packaging/release.py plan ledger.db "$BASE" "$(git rev-parse origin/main)" "$REBUILD" >> "$GITHUB_OUTPUT"
+      - if: github.ref == 'refs/heads/main' && steps.allocate.outputs.bundle != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reservation
+          path: ledger.db
+          if-no-files-found: error
+
+  verifier:
+    needs: ledger
+    if: needs.ledger.outputs.bundle != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ fromJSON(needs.ledger.outputs.bundle).sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - working-directory: cmd/ls-switch
+        run: |
+          go test -mod=readonly ./...
+          go vet -mod=readonly ./...
+          CGO_ENABLED=0 go build -mod=readonly -trimpath .
+
+  build:
+    needs: ledger
+    if: needs.ledger.outputs.bundle != ''
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [debian-13-amd64, ubuntu-22.04-amd64, ubuntu-24.04-amd64, ubuntu-26.04-amd64]
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      BUNDLE: ${{ needs.ledger.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ fromJSON(needs.ledger.outputs.bundle).sha }}
+          persist-credentials: false
+      - run: bash packaging/hosted.sh build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bridge-${{ matrix.platform }}
+          path: bridge.tar.gz
+          if-no-files-found: error
+
+  vm:
+    needs: [ledger, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [debian-13-amd64, ubuntu-22.04-amd64, ubuntu-24.04-amd64, ubuntu-26.04-amd64]
+        tier: [minimum, patched]
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TIER: ${{ matrix.tier }}
+      BUNDLE: ${{ needs.ledger.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: package-${{ matrix.platform }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: bridge-${{ matrix.platform }}
+      - run: bash packaging/hosted.sh vm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: proof-${{ matrix.platform }}-${{ matrix.tier }}
+          path: ${{ matrix.platform }}.${{ matrix.tier }}.json
+          if-no-files-found: error
+
+  verify:
+    needs: [ledger, verifier, vm]
+    runs-on: ubuntu-24.04
+    env:
+      BUNDLE: ${{ needs.ledger.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: 'package-*'
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: 'proof-*'
+          path: dist
+          merge-multiple: true
+      - run: |
+          git merge-base --is-ancestor "$(jq -r .sha <<<"$BUNDLE")" "$GITHUB_SHA"
+          python3 -IB packaging/release.py assemble "$BUNDLE" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified
+          path: dist/
+          if-no-files-found: error
+
+  upload:
+    needs: [ledger, verify]
+    if: >-
+      !cancelled() && github.repository == 'HAKUAGOD/Logsentry' && github.ref == 'refs/heads/main'
+      && needs.ledger.result == 'success' && needs.ledger.outputs.bundle != ''
+    runs-on: ubuntu-24.04
+    environment: release-upload
+    permissions:
+      contents: write
+    env:
+      BUNDLE: ${{ needs.ledger.outputs.bundle }}
+      PARENT: ${{ needs.ledger.outputs.parent }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: reservation
+      - name: Record the lease even if the matrix failed
+        run: |
+          git merge-base --is-ancestor "$(jq -r .sha <<<"$BUNDLE")" origin/main
+          bash packaging/ledger.sh reserve
+      - if: needs.verify.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified
+          path: dist
+      - if: needs.verify.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -IB packaging/publish.py upload dist/release.json "$BUNDLE"
+          python3 -IB packaging/release.py record ledger.db dist/release.json
+          bash packaging/ledger.sh publish
+
+  sign:
+    needs: [ledger, verify, upload]
+    if: github.ref == 'refs/heads/main' && vars.LOGSENTRY_SIGNER_ORIGIN != ''
+    runs-on: ubuntu-24.04
+    environment: release-candidate
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified
+          path: dist
+      - env:
+          BUNDLE: ${{ needs.ledger.outputs.bundle }}
+          SIGNER_ORIGIN: ${{ vars.LOGSENTRY_SIGNER_ORIGIN }}
+        run: python3 -IB packaging/publish.py candidate dist/release.json "$BUNDLE"

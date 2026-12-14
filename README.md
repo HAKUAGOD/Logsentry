@@ -318,33 +318,22 @@ sudo logsentryctl rules import rules.yaml access.log
 
 ### 在 Telegram 更新
 
-在私聊发送 `/versions`，点「更新 web01」「更新网关」或「更新全部」。也可直接发送 `/update_gateway`。全部更新时，网关等本批其他机器都上报目标版本后再重启。出现失败或超时，网关会取消自身更新，保持在线。核对机器编号和目标提交，5 分钟内回复一个新的 6 位动态码。尚未确认时可发 `/cancel`。已是目标版本、从未接入或还没上报版本的机器会跳过。一次最多更新 50 台。离线机器如果在任务过期前没能领取，重新上线后再更新即可。
+远程更新需要先在每台机器上[接入签名更新](UPGRADE.md#签名更新的首次接入)。普通源码安装只提供审计和管理服务。网关和节点均需时钟同步，并能通过 HTTPS 访问 `raw.githubusercontent.com`、`github.com` 及 `release-assets.githubusercontent.com`。签名目录、撤销表或对应平台包不可用时保留原版。
 
-目标版本来自 [公开仓库的 main 分支](https://github.com/HAKUAGOD/Logsentry/tree/main)，不需要 GitHub 密钥。网关和受管机器需要能访问 GitHub API，受管机器还要能访问 `codeload.github.com`。每台机器会再次核对提交号。如果确认期间公开版又有新提交，请重新发起更新。
+1. 私聊发 `/versions` 查看版本、提交、构建序号和配方代次。用 `/update web01` 更新单机，`/update_all` 包含网关，`/update_gateway` 只更新网关。默认选择签名稳定目录。普通 main 提交不会改变当前选择。
+2. 核对目标机器、平台、版本、提交、清单和包摘要，5 分钟内回复新的 6 位动态码，也可用 `/cancel` 取消待确认操作。确认时和切换前都会再次核对。若有机器未接入、心跳过期或协议不兼容，整批暂停，可单独选择就绪机器。
+3. 一批最多 50 台。每波最多 5 台，注册表中具有相同 `group:名称` 标签的机器分波。只有上一波的节点都交回匹配的签名回执并上报新版心跳，下一波才能领取任务。网关最后更新，失败、超时或验收不明会阻止继续派发。普通节点和网关的授权从预览时分别计时 600 秒和 4500 秒，过期需重新确认。
+4. 每台机器独立验证预编译包，在维护窗口内等待审计、通知和命令自然结束，最长 300 秒。切换只覆盖程序和管理脚本，配置、密钥、提示词、报告、游标、数据库和服务定义保留原状。缺少运行库、规则发生变化或不兼容的数据迁移需另行维护。
 
-更新会在后台编译和自检，通过后替换程序和管理脚本并短暂重启正在运行的管理服务。配置、密钥、检查周期和历史数据会保留。系统服务定义、依赖或配置格式发生变化的大版本请按升级说明手动安装。
-
-用 `/pending` 查进度。机器人收到新版心跳后才会通知完成。更新失败时可在对应机器运行 `sudo journalctl -u logsentry-update.service -n 50 --no-pager` 查看原因。
-
-如果提示「无法确认公开版最新提交」，更新还没开始。请在网关运行 `sudo -u logsentry-gateway /usr/bin/python3 -I /opt/logsentry/admin/update-node.py latest`。正常会输出 40 位提交号。2.4.2 起，GitHub API 超时或限流时会尝试从 GitHub 的 main 源码包读取提交号。旧版网关卡在这一步时，请先按下方步骤手动升级网关。
-
-### 第一次升级到支持远程更新的版本
-
-2.2.0 之前的版本无法接收更新任务。第一次请手动更新网关和各受管机器，之后就可以使用上面的按钮。网关首次升级到 2.3.0 请手动安装并重启管理服务，之后即使网关没有登记为受管机器，也可以在 Telegram 直接更新。已装 2.2.0 的普通节点可以远程更新。
-
-在原项目目录更新。安装脚本会保留配置、密钥和历史报告。旧版本用户也可查看[升级说明](UPGRADE.md)。
+用 `/pending`、`/failed` 或本机 `logsentryctl update-status` 查看结果。排障可运行以下命令。
 
 ```bash
-git pull --ff-only && sudo sh scripts/quick-install.sh
+sudo journalctl -u 'logsentry-update@*.service' -u logsentry-update-recover.service -n 80 --no-pager
 ```
 
-使用多机管理时，网关和受管机器都要更新。等正在执行的任务结束后，在各机运行以下命令，让运行中的服务加载新版。
+试点选版和已提交后的紧急回退均限单机。回退还需要离线许可和单独的动态码确认，详见[升级与恢复](UPGRADE.md#版本约束与紧急回退)。
 
-```bash
-sudo systemctl try-restart logsentry-control-broker.service logsentry-approvald.service logsentry-gatewayd.service logsentry-control-agent.service
-```
-
-内存较小的机器可用 `sudo JOBS=1 sh scripts/quick-install.sh` 降低编译时的内存占用。
+### 卸载
 
 卸载程序但保留配置和报告，运行 `sudo logsentryctl uninstall`。如果还要清除全部数据，请在卸载前先预览范围，确认后再执行第二行。
 

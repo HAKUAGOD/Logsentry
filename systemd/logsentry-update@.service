@@ -1,0 +1,15 @@
+[Unit]
+Description=Install approved LogSentry bundle %i
+After=network-online.target
+Wants=network-online.target
+OnFailure=logsentry-update-recover.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/logsentry-update/switch.py install %i
+TimeoutStartSec=900
+UMask=0077
+Nice=10
+LimitCORE=0
+ProtectHome=yes
+PrivateTmp=yes

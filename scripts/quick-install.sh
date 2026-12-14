@@ -10,6 +10,10 @@ test -d /run/systemd/system && test -f /etc/debian_version || {
   echo '请在使用 systemd 的 Debian 或 Ubuntu 系统上安装。' >&2; exit 1
 }
 
+if test -L /opt/logsentry/current || test -e /opt/logsentry/maintenance; then
+  echo '这台机器已接入签名更新，请使用 /update。' >&2
+  exit 1
+fi
 work=$(mktemp -d /var/tmp/logsentry.XXXXXXXX)
 builder=
 cleanup() {

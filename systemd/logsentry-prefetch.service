@@ -1,0 +1,15 @@
+[Unit]
+Description=Cache verified stable LogSentry archive
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=logsentry-fetch
+ExecStart=/usr/libexec/logsentry-update/switch.py prefetch
+TimeoutStartSec=135
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/logsentry-fetch
+UMask=0077

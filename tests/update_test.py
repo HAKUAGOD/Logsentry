@@ -1,64 +1,225 @@
-import importlib.util
+import copy
 import io
+import json
+import time
+from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
-script = Path(__file__).resolve().parents[1] / "scripts/update-node.py"
-spec = importlib.util.spec_from_file_location("updater", script)
-updater = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(updater)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import bundle as b
+import switch
+
+PLATFORM = "debian-13-amd64"
+
+
+def release(seq, recipe=1, version="2.4.3", sha="a"):
+    files = [{"path": name, "mode": "0755", "bytes": 3, "sha256": b.digest(b"new")} for name in b.FILES]
+    abi = {name: {"needed": ["libc.so.6"], "symbols": ["GLIBC_2.34"]} for name in b.ELF}
+    platforms = {p: {"asset": f"logsentry-b{seq}-r{recipe}-{p}.tar.gz", "bytes": 100, "expanded": 30,
+                     "sha256": b.digest(f"{seq}:{recipe}:{p}".encode()), "files": files, "abi": abi,
+                     "depends": ["libc6 (>= 2.34)"], "evidence_sha256": "d"*64} for p in b.PLATFORMS}
+    return {"schema": 1, "repo": b.REPO, "version": version, "sha": sha*40, "build_seq": seq, "recipe": recipe,
+            "wire": [1], "installer_min": 2, "data_epoch": 1, "state_rw": [1],
+            "upgrade_from": [{"sha": "a"*40, "build_seq": 1}], "platforms": platforms}
+
+
+def catalog(r):
+    return {"release": r, "selection": 3, "manifest_sha256": b.digest(json.dumps(r).encode()), "disabled": []}
 
 
 class UpdateTest(unittest.TestCase):
-    def test_api_timeout_uses_main_archive_revision(self):
-        for sha in ("a" * 40, "", "z" * 40):
-            blob = io.BytesIO()
-            with tarfile.open(fileobj=blob, mode="w:gz", pax_headers={"comment": sha}) as archive:
-                archive.addfile(tarfile.TarInfo("Logsentry-main/"))
-            with patch.object(updater, "download", side_effect=[TimeoutError(), blob.getvalue()]) as fetch:
-                if sha == "a" * 40:
-                    self.assertEqual(updater.latest(), sha)
-                else:
+    def setUp(self):
+        self.old = b.installed(catalog(release(1)), PLATFORM)
+        self.new = catalog(release(2, sha="b"))
+        self.node = "web01"
+        self.key = "1"*16
+
+    def decide(self, new, old=None, high=None, selector="stable", used=()):
+        old = old or self.old
+        return b.authorize(new, selector, old, high or old, self.node, self.key, 100, used)
+
+    def test_reject_old_source_frontend(self):
+        for args in (["latest"], ["apply", "a"*40, "b"*32], ["build", "b"*40]):
+            result = subprocess.run([sys.executable, "-I", str(ROOT/"scripts/update-node.py"), *args],
+                                    capture_output=True, timeout=3)
+            self.assertEqual(result.returncode, 2)
+
+    def test_reject_invalid(self):
+        for field, value in (("schema", True), ("repo", "other"), ("upgrade_from", []), ("wire", [2]),
+                             ("sha", "C"*40), ("version", "2.04.4"), ("recipe", 0), ("build_seq", False),
+                             ("installer_min", 3), ("state_rw", [2]), ("data_epoch", 2), ("url", "x")):
+            data = copy.deepcopy(self.new)
+            data["release"][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.decide(data)
+        with self.assertRaises(ValueError):
+            b.decode('{"a":{"sha":1,"sha":2}}')
+        for field, value in (("asset", "../x"), ("expanded", 2**30), ("bytes", 0), ("sha256", "x"),
+                             ("files", []), ("abi", {}), ("depends", [])):
+            data = copy.deepcopy(self.new)
+            data["release"]["platforms"][PLATFORM][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.decide(data)
+        for field in ("platforms", "files"):
+            data = copy.deepcopy(self.new)
+            if field == "platforms":
+                del data["release"]["platforms"]["ubuntu-22.04-amd64"]
+            else:
+                files = data["release"]["platforms"][PLATFORM]["files"]
+                files[-1] = files[0]
+            with self.assertRaises(ValueError):
+                self.decide(data)
+
+    def test_high_water_and_identity(self):
+        self.assertEqual(self.decide(self.new), "upgrade")
+        self.assertEqual(self.decide(catalog(release(1, 2))), "upgrade")
+        self.assertEqual(self.decide(catalog(release(1))), "current")
+        for target in (release(2), release(1, 2, sha="b"), release(1, version="2.4.4"), release(2, version="2.3.99")):
+            with self.assertRaises(ValueError):
+                self.decide(catalog(target))
+        high = b.installed(catalog(release(4, 2, "2.10.0", "c")), PLATFORM)
+        for target in (release(3, version="3.0.0", sha="d"), release(5, version="2.9.9", sha="e"), release(4, 2, "2.10.1", "c")):
+            with self.assertRaises(ValueError):
+                self.decide(catalog(target), high=high)
+        self.new["disabled"] = [self.new["manifest_sha256"]]
+        with self.assertRaises(ValueError):
+            self.decide(self.new)
+
+    def test_rollback_requires_bound_unused_permit_and_preserves_high_water(self):
+        old = b.installed(self.new, PLATFORM)
+        target = catalog(release(1))
+        permit = {"server_id": self.node, "node_key_id": self.key, "source": old["manifest_sha256"],
+                  "target": target["manifest_sha256"], "nonce": "0"*32, "not_before": 80, "expires": 101}
+        selector = "rollback/" + permit["target"] + "/" + permit["nonce"]
+        with self.assertRaises(ValueError):
+            self.decide(target, old, selector=selector)
+        target.update(permit=permit, permit_sha256="e"*64)
+        self.assertEqual(self.decide(target, old, selector=selector), "rollback")
+        for key, value in (("source", "a"*64), ("target", "b"*64), ("server_id", "other"),
+                           ("node_key_id", "c"*16), ("expires", 100), ("not_before", 101), ("nonce", "1"*32)):
+            invalid = copy.deepcopy(target)
+            invalid["permit"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.decide(invalid, old, selector=selector)
+        with self.assertRaises(ValueError):
+            self.decide(target, old, selector=selector, used=[permit["nonce"]])
+        with self.assertRaises(ValueError):
+            self.decide(target, old)
+        target["disabled"] = [permit["target"]]
+        with self.assertRaises(ValueError):
+            self.decide(target, old, selector=selector)
+        self.assertEqual(b.high_water("rollback", old, self.old), old)
+
+    def test_waves_pilot_and_confirmation(self):
+        node = {"server_id": self.node, "node_key_id": self.key, "fingerprint": "a"*64,
+                "bundle1": {"current": self.old, "high": self.old, "pilot": False}}
+        candidate = b.candidate(self.new["release"])
+        with self.assertRaises(ValueError):
+            switch.preview(self.new, candidate, [node])
+        node["bundle1"]["pilot"] = True
+        signed = switch.preview(self.new, candidate, [node])["nodes"][0]["args"]
+        self.assertEqual(signed["target"]["channel"], candidate)
+        nodes = [dict(node, server_id=str(i)) for i in range(7)] + [dict(node, server_id="_gateway")]
+        with self.assertRaises(ValueError):
+            switch.preview(self.new, "stable", nodes*7)
+        def waves():
+            return [n["args"]["wave"] for n in switch.preview(self.new, "stable", nodes)["nodes"]]
+        self.assertEqual(waves(), [1,1,1,1,1,2,2,3])
+        nodes[1]["tags"] = nodes[2]["tags"] = ["group:cache"]
+        self.assertEqual(waves(), [1,1,2,2,2,2,2,3])
+        self.assertNotIn("args", switch.preview(catalog(release(1)), "stable", [node])["nodes"][0])
+        args = switch.preview(self.new, "stable", [node])["nodes"][0]["args"]
+        args.update(window_start="2020-01-01T00:00:00Z", window_end="2099-01-01T00:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(switch, "DATA", Path(tmp)), \
+                patch.object(switch, "platform", return_value=PLATFORM):
+            db = switch.database()
+            try:
+                cmd = {"args": args, "server_id": self.node}
+                self.assertEqual(switch.admit(db, cmd, self.new, node["bundle1"]), "upgrade")
+                for key, value in (("selection", 4), ("manifest_sha256", "b"*64)):
                     with self.assertRaises(ValueError):
-                        updater.latest()
-                self.assertEqual(fetch.call_args.args[0],
-                                 "https://codeload.github.com/HAKUAGOD/Logsentry/tar.gz/refs/heads/main")
+                        switch.admit(db, cmd, dict(self.new, **{key: value}), node["bundle1"])
+                args["window_end"] = "2021-01-01T00:00:00Z"
+                with self.assertRaises(ValueError):
+                    switch.admit(db, cmd, self.new, node["bundle1"])
+            finally:
+                db.close()
 
-    def test_wrong_branch_is_rejected(self):
-        with patch.object(updater, "download", return_value=b'{"ref":"refs/tags/main"}'):
-            with self.assertRaises(ValueError):
-                updater.latest()
+    def test_recovery_uses_only_durable_commit(self):
+        for stage in ("draining", "prepared", "committed", "revoked"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(switch, "DATA", Path(tmp)), patch.object(switch, "GATE", Path(tmp)/"gate"), \
+                    patch.object(switch, "replace"), patch.object(switch, "manage") as manage, \
+                    patch.object(switch, "check_slot"), patch.object(switch, "restart") as start, \
+                    patch.object(switch, "CURRENT") as current, \
+                    patch.object(switch, "switch_to") as select, patch.object(switch, "finish") as finish:
+                db = switch.database()
+                old = {"current": self.old, "high": self.old}
+                slot = b.installed(self.new, PLATFORM)
+                new = {"current": slot, "high": slot}
+                tx = {"id": "1"*32, "new": new, "units": {}, "disabled": [], "checked": time.time()}
+                if stage == "revoked":
+                    tx["disabled"] = [self.old["package_sha256"]]
+                with db:
+                    switch.save(db, "installed", old)
+                    switch.save(db, "pending", dict(tx, phase="draining" if stage == "draining" else "prepared"))
+                if stage == "committed":
+                    switch.commit(db, tx)
+                    current.resolve.return_value = switch.slot(new)
+                db.close()
+                db = switch.database()
+                try:
+                    if stage == "revoked":
+                        with self.assertRaises(ValueError):
+                            switch.recover(db)
+                        finish.assert_not_called()
+                        select.assert_not_called()
+                        continue
+                    switch.recover(db)
+                    self.assertEqual(finish.call_args.args[-1], stage == "committed")
+                    if stage != "prepared":
+                        select.assert_not_called()
+                        manage.assert_not_called()
+                    else:
+                        select.assert_called_once_with(switch.slot(old))
+                    if stage == "committed":
+                        start.assert_called_once_with({}, switch.slot(new))
+                finally:
+                    db.close()
 
-    def test_changed_revision_stops_before_download(self):
-        with patch.object(updater, "latest", return_value="a" * 40), patch.object(updater, "download") as fetch:
-            with self.assertRaises(ValueError):
-                updater.build("b" * 40)
-            fetch.assert_not_called()
-
-    def test_restart_failure_restores_all_programs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for directory in ("bin", "admin", "out", "src/scripts"):
-                (root / directory).mkdir(parents=True)
-            targets = []
-            for name in (*updater.PROGRAMS, "logsentryctl", "update-node.py", "telegram-admin.sh", "uninstall.sh"):
-                target = root / ("bin" if name in updater.PROGRAMS or name == "logsentryctl" else "admin") / name
-                target.write_text("old")
-                targets.append(target)
-                (root / ("out" if name in updater.PROGRAMS else "src/scripts") / name).write_text("new")
-            def restart(args, **kwargs):
-                if args[0] == "systemctl" and targets[0].read_text() == "new":
-                    self.assertTrue(all(t.read_text() == "new" for t in targets))
-                    raise RuntimeError("failed restart")
-            with patch.object(updater, "BIN", root / "bin"), patch.object(updater, "ADMIN", root / "admin"), \
-                 patch.object(updater, "active", side_effect=lambda unit: unit == "logsentry-control-agent"), \
-                 patch.object(updater.subprocess, "run", side_effect=restart):
-                with self.assertRaisesRegex(RuntimeError, "failed restart"):
-                    updater.install(root)
-            self.assertTrue(all(t.read_text() == "old" for t in targets))
+    def test_only_ten_regular_files(self):
+        for bad in ("../escape", "/bin/x", b.FILES[0], "link", "extra", "mode", "hash", None):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
+                for i, path in enumerate(b.FILES):
+                    info = tarfile.TarInfo(path)
+                    info.mode = 0o755
+                    info.size = 3
+                    if i == 1 and bad:
+                        if bad == "link":
+                            info.type = tarfile.SYMTYPE
+                        elif bad == "mode":
+                            info.mode = 0o777
+                        elif bad != "hash":
+                            info.name = bad
+                    tar.addfile(info, io.BytesIO(b"bad" if bad == "hash" else b"new"))
+            data.seek(0)
+            with tempfile.TemporaryDirectory() as tmp:
+                def extract():
+                    b.unpack(data, Path(tmp), self.new["release"]["platforms"][PLATFORM])
+                if bad:
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        extract()
+                else:
+                    extract()
+                    for path in b.FILES:
+                        self.assertEqual((Path(tmp)/path).read_bytes(), b"new")
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <sqlite3.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -687,15 +688,54 @@ json list_rules(const BrokerSettings &settings, const Command &cmd) {
     return {{"revision", sha256_hex(text)}, {"count", count}, {"items", items}};
 }
 
+std::string certificate_fingerprint(const fs::path &path);
+
+void check_bundle_node(const BrokerSettings &settings, const Command &cmd) {
+    const bool self = cmd.server_id == "_gateway";
+    if (self != fs::exists("/etc/logsentry/keys/controller.key") ||
+        cmd.args.at("node_key_id") != control::key_id(self ? settings.controller_public_key : settings.node_public_key) ||
+        cmd.args.at("fingerprint") != certificate_fingerprint(self ? "/etc/logsentry/tls/gateway.crt" :
+                                                                    "/etc/logsentry/tls/node.crt") ||
+        !fs::exists("/usr/libexec/logsentry-update/ls-switch"))
+        throw std::runtime_error("bundle node identity changed or not enrolled");
+}
+
+// An acknowledgement can only release the exact, previously accepted envelope.
+Command bundle_record(const BrokerSettings &settings, const std::string &id, const Command *ack = nullptr) {
+    sqlite3 *db = nullptr;
+    const int opened = sqlite3_open_v2(settings.replay_database.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> close(db, sqlite3_close);
+    if (opened != SQLITE_OK)
+        throw std::runtime_error("bundle queue unavailable");
+    sqlite3_busy_timeout(db, 2000);
+    const auto sql = ack ?
+        "UPDATE bundle_queue SET acked=1 WHERE id=?1 AND payload=?2 AND acked=0 AND "
+        "received BETWEEN strftime('%s','now')-30 AND CAST(strftime('%s','now') AS INTEGER) RETURNING payload" :
+        "SELECT payload FROM bundle_queue WHERE id=?1 AND acked=1";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK)
+        throw std::runtime_error("bundle queue missing");
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> cleanup(st, sqlite3_finalize);
+    sqlite3_bind_text(st, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    if (ack)
+        sqlite3_bind_text(st, 2, json(*ack).dump().c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) != SQLITE_ROW)
+        throw std::runtime_error("bundle acknowledgement missing or expired");
+    const auto cmd = json::parse(reinterpret_cast<const char *>(sqlite3_column_text(st, 0))).get<Command>();
+    if (sqlite3_step(st) != SQLITE_DONE || cmd.action != "update_bundle" || cmd.command_id != id)
+        throw std::runtime_error("invalid bundle record");
+    return cmd;
+}
+
 CommandResult execute_broker_action(const BrokerSettings &settings, const Command &command) {
     CommandResult result;
     result.command_id = command.command_id;
-    result.server_id = settings.server_id;
+    result.server_id = command.server_id;
     result.started_at = utc_now();
     result.status = "ok";
     std::cerr << "task=" << command.command_id << " action=" << command.action << " started\n";
     try {
-        if (command.args.contains("node_key_id") && command.action != "update" &&
+        if (command.args.contains("node_key_id") && command.action != "update_bundle" &&
             command.args.at("node_key_id") != control::key_id(settings.node_public_key))
             throw ActionFailure("node_changed", 0);
         if (command.action == "jobs" || command.action == "change_job" ||
@@ -773,16 +813,8 @@ CommandResult execute_broker_action(const BrokerSettings &settings, const Comman
             (void)output;
             run_fixed_program("/usr/bin/systemctl", {"restart", "logsentry.timer"}, 30);
             result.data = {{"interval", interval}};
-        } else if (command.action == "update") {
-            const bool self = command.server_id == "_gateway";
-            if (self != fs::exists("/etc/logsentry/keys/controller.key") ||
-                command.args.at("node_key_id") != control::key_id(
-                    self ? settings.controller_public_key : settings.node_public_key))
-                throw ActionFailure("node_changed", 0);
-            run_fixed_program("/usr/bin/systemd-run",
-                {"--quiet", "--collect", "--unit=logsentry-update", "-p", "Nice=10",
-                 "--", "/usr/bin/python3", "-I", "/opt/logsentry/admin/update-node.py",
-                 "apply", command.args.at("commit").get<std::string>(), command.command_id}, 10);
+        } else if (command.action == "update_bundle") {
+            result.data = {{"manifest_sha256", command.args.at("target").at("manifest_sha256")}};
             result.status = "accepted";
         } else if (command.action == "uninstall") {
             const auto gateway = YAML::LoadFile(settings.logsentry_config.string())["control"]["gateway"];
@@ -850,16 +882,38 @@ int broker_impl(const fs::path &config_path) {
         }
         try {
             const auto request = json::parse(read_line(client));
-            const auto command = request.get<Command>();
+            const bool ack = request.size() == 1 && request.contains("bundle_ack");
+            const auto command = (ack ? request.at("bundle_ack") : request).get<Command>();
             const bool self = command.server_id == "_gateway";
-            if ((self && command.action != "update") || (!self && !fs::exists(settings.node_private_key)))
+            if ((self && command.action != "update_bundle") || (!self && !fs::exists(settings.node_private_key)))
                 throw std::runtime_error("invalid broker target");
             control::validate_command_shape(command, self ? "_gateway" : settings.server_id,
                                             settings.controller_public_key);
-            if (!control::accept_sqlite_replay(settings.replay_database, command.command_id, command.nonce,
-                                               "commands"))
-                throw std::runtime_error("replayed control command");
-            write_line(client, json(execute_broker_action(settings, command)).dump());
+            const bool bundle = command.action == "update_bundle";
+            const auto close_lock = [](FILE *file) { std::fclose(file); };
+            std::unique_ptr<FILE, decltype(close_lock)> execution(nullptr, close_lock);
+            if (fs::exists("/opt/logsentry/exec.lock")) {
+                execution.reset(std::fopen("/opt/logsentry/exec.lock", "re"));
+                if (!execution || ::flock(::fileno(execution.get()), LOCK_SH | LOCK_NB))
+                    throw std::runtime_error("node in maintenance");
+            }
+            if (fs::exists("/opt/logsentry/maintenance"))
+                throw std::runtime_error("node in maintenance");
+            if (bundle)
+                check_bundle_node(settings, command);
+            if (ack) {
+                if (!bundle)
+                    throw std::runtime_error("invalid acknowledgement");
+                bundle_record(settings, command.command_id, &command);
+                run_fixed_program("/usr/bin/systemctl", {"start", "--no-block",
+                    "logsentry-update@" + command.command_id + ".service"}, 10);
+                write_line(client, R"({"ok":true})");
+            } else {
+                if (!control::accept_sqlite_replay(settings.replay_database, command.command_id, command.nonce,
+                                                   "commands", bundle ? &command : nullptr))
+                    throw std::runtime_error("replayed control command");
+                write_line(client, json(execute_broker_action(settings, command)).dump());
+            }
         } catch (const std::exception &error) {
             try {
                 write_line(client, json{{"status", "error"}, {"code", error.what()}}.dump());
@@ -1099,12 +1153,17 @@ int approval_impl(const fs::path &config_path) {
                 const auto batch_id = request.value("batch_id", "");
                 std::vector<Command> unsigned_commands;
                 unsigned_commands.reserve(request["commands"].size());
+                std::set<std::string> targets, fingerprints;
                 for (const auto &item : request["commands"]) {
                     const auto command = item.get<Command>();
                     if (command.requested_by != administrator || command.parent_id != batch_id ||
-                        (command.action != "run_now" && command.action != "update") ||
+                        (command.action != "run_now" && command.action != "update_bundle") ||
                         (!unsigned_commands.empty() && (command.action != unsigned_commands.front().action ||
-                         (command.action == "update" && command.args.at("commit") != unsigned_commands.front().args.at("commit")))) ||
+                         (command.action == "update_bundle" && command.args.at("target") != unsigned_commands.front().args.at("target")))) ||
+                        !targets.insert(command.server_id).second ||
+                        (command.action == "update_bundle" &&
+                         (!fingerprints.insert(command.args.at("fingerprint").get<std::string>()).second ||
+                          (request["commands"].size() > 1 && command.args.at("target").at("channel") != "stable"))) ||
                         command.approval_level != "totp" ||
                         !unsigned_command_shape(command))
                         throw std::runtime_error("invalid batch command");
@@ -1133,7 +1192,7 @@ int approval_impl(const fs::path &config_path) {
                      request.at("command").get<Command>().approval_level == "totp"))
                     throw std::runtime_error("invalid approval request");
                 const auto command = request.at("command").get<Command>();
-                if (command.requested_by != administrator || !unsigned_command_shape(command))
+                if (command.action == "update_bundle" || command.requested_by != administrator || !unsigned_command_shape(command))
                     throw std::runtime_error("invalid approval request");
                 if (command.approval_level == "totp") {
                     const auto counter = totp_counter(settings.totp_secret_file, code);
@@ -1164,6 +1223,39 @@ int approval_impl(const fs::path &config_path) {
 }
 
 } // namespace
+
+int bundle_helper(const char *mode, const char *id) {
+#ifndef _WIN32
+    if (::geteuid() != 0)
+        return 2;
+    const auto settings = load_broker_settings("/etc/logsentry/config.yaml");
+    const auto cmd = bundle_record(settings, id);
+    if (std::string_view(mode) == "--verify-bundle") {
+        control::validate_command_shape(cmd, cmd.server_id == "_gateway" ? "_gateway" : settings.server_id,
+                                        settings.controller_public_key);
+        check_bundle_node(settings, cmd);
+        std::cout << json(cmd).dump() << '\n';
+        return 0;
+    }
+    if (std::string_view(mode) == "--bundle-receipt") {
+        if (cmd.server_id == "_gateway") {
+            std::cout << "null\n";
+            return 0;
+        }
+        CommandResult receipt;
+        receipt.server_id = settings.server_id;
+        receipt.command_id = id;
+        receipt.status = "ok";
+        receipt.code = "bundle_committed";
+        receipt.started_at = cmd.issued_at;
+        receipt.finished_at = utc_now();
+        receipt.data = {{"target", cmd.args.at("target")}, {"package_sha256", cmd.args.at("package_sha256")}};
+        std::cout << json(sign_result(settings, receipt)).dump() << '\n';
+        return 0;
+    }
+#endif
+    return 2;
+}
 
 int run_control_broker(const fs::path &config_path) {
     return broker_impl(config_path);
@@ -1256,10 +1348,10 @@ std::string certificate_fingerprint(const fs::path &path) {
 
 #ifndef _WIN32
 std::string broker_request(const fs::path &socket, const Command &command,
-                           const std::function<void()> &heartbeat = {}) {
+                           const std::function<void()> &heartbeat = {}, bool ack = false) {
     const auto fd = connect_unix(socket);
     try {
-        write_line(fd, json(command).dump());
+        write_line(fd, (ack ? json{{"bundle_ack", command}} : json(command)).dump());
         if (command.action == "run_now" && heartbeat) {
             const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(audit_wait_seconds);
             pollfd waiter{fd, POLLIN, 0};
@@ -1288,6 +1380,26 @@ std::string broker_request(const fs::path &socket, const Command &command,
         throw;
     }
 }
+
+json local_status() {
+    json status = {{"state", "online"}, {"protocol_version", control::protocol_version},
+                   {"version", LOGSENTRY_VERSION}, {"build", LOGSENTRY_BUILD_ID}};
+    std::ifstream file("/usr/share/logsentry/update-state");
+    if (!file)
+        return status;
+    auto progress = json::parse(file, nullptr, false);
+    if (progress.is_object() && progress.contains("bundle1")) {
+        const auto &slot = progress.at("bundle1").at("current");
+        if (slot.at("sha") == LOGSENTRY_BUILD_ID && slot.at("version") == LOGSENTRY_VERSION &&
+            slot.at("build_seq") == LOGSENTRY_BUILD_SEQ && slot.at("recipe") == LOGSENTRY_RECIPE &&
+            fs::is_symlink("/opt/logsentry/current") &&
+            fs::read_symlink("/opt/logsentry/current") == fs::path("/opt/logsentry/slots") / slot.value("package_sha256", "")) {
+            progress["bundle1"]["pilot"] = fs::exists("/etc/logsentry/update/pilot");
+            status.update(progress);
+        }
+    }
+    return status;
+}
 #endif
 
 int agent_impl(const fs::path &config_path, bool once) {
@@ -1304,16 +1416,13 @@ int agent_impl(const fs::path &config_path, bool once) {
     try {
         auto last_heartbeat = std::chrono::steady_clock::now() - std::chrono::seconds(config.heartbeat_seconds);
         auto heartbeat = [&](const std::string &audit) {
-            json status = {{"state", "online"}, {"protocol_version", control::protocol_version},
-                           {"version", LOGSENTRY_VERSION}, {"build", LOGSENTRY_BUILD_ID}};
+            auto status = local_status();
+            if (status.contains("receipt") && status.at("receipt").is_null()) {
+                status.erase("update_phase");
+                status.erase("update_task");
+            }
             if (!audit.empty())
                 status["audit_task"] = audit;
-            std::ifstream progress("/usr/share/logsentry/update-state");
-            std::string task, phase;
-            if (progress >> task >> phase) {
-                status["update_task"] = task;
-                status["update_phase"] = phase;
-            }
             curl_json_request(base + "/v1/agent/heartbeat",
                               json{{"server_id", config.server_id}, {"fingerprint", fingerprint},
                                    {"status", status}}
@@ -1321,8 +1430,23 @@ int agent_impl(const fs::path &config_path, bool once) {
                               config, 20);
             last_heartbeat = std::chrono::steady_clock::now();
         };
+        if (fs::exists("/opt/logsentry/maintenance")) {
+            curl_json_request(base + "/v1/agent/heartbeat",
+                json{{"server_id", config.server_id}, {"fingerprint", fingerprint}, {"probe", true},
+                     {"status", {{"state", "maintenance"}, {"protocol_version", control::protocol_version}}}}.dump(),
+                config, 10);
+            atomic_write_text("/run/logsentry-control/probe-" + std::to_string(::getpid()), "ok", 0600);
+        }
         do {
-            if (std::chrono::steady_clock::now() - last_heartbeat >= std::chrono::seconds(config.heartbeat_seconds))
+            if (fs::exists("/opt/logsentry/maintenance")) {
+                if (std::chrono::steady_clock::now() - last_heartbeat >= std::chrono::seconds(15) &&
+                    local_status().value("update_phase", "") == "draining")
+                    heartbeat("");
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                continue;
+            }
+            if (std::chrono::steady_clock::now() - last_heartbeat >= std::chrono::seconds(
+                    std::min(config.heartbeat_seconds, 45U)))
                 heartbeat("");
             const auto poll = curl_json_request(base + "/v1/agent/poll",
                                                 json{{"server_id", config.server_id},
@@ -1341,9 +1465,27 @@ int agent_impl(const fs::path &config_path, bool once) {
                     throw std::runtime_error(result_document.value("code", "broker rejected command"));
                 const auto result = result_document.get<CommandResult>();
                 control::validate_result_shape(result, config.server_id, config.node_public_key);
-                curl_json_request(base + "/v1/agent/result",
-                                  json{{"server_id", config.server_id}, {"fingerprint", fingerprint},
-                                       {"result", result}}.dump(), config, 30);
+                const bool bundle = command.action == "update_bundle" && result.status == "accepted";
+                const auto send_result = [&] {
+                    return curl_json_request(base + "/v1/agent/result",
+                        json{{"server_id", config.server_id}, {"fingerprint", fingerprint},
+                             {"result", result}}.dump(), config, bundle ? 8 : 30);
+                };
+                const auto reply = [&] {
+                    for (int attempt = 0;; ++attempt) {
+                        try {
+                            return send_result();
+                        } catch (...) {
+                            if (!bundle || attempt == 2)
+                                throw;
+                        }
+                    }
+                }();
+                if (bundle && json::parse(reply.body).value("bundle_ack", "") == command.command_id) {
+                    if (!json::parse(broker_request(config.broker_socket, command, {}, true)).value("ok", false))
+                        throw std::runtime_error("broker declined bundle acknowledgement");
+                    last_heartbeat = std::chrono::steady_clock::time_point{};
+                }
             }
             if (!once)
                 std::this_thread::sleep_for(std::chrono::seconds(config.poll_seconds));
@@ -1373,7 +1515,7 @@ std::int64_t unix_now() {
 std::string action_name(const std::string &action) {
     if (action == "status") return "查看运行状态";
     if (action == "run_now") return "检查日志";
-    if (action == "update") return "更新 LogSentry";
+    if (action == "update_bundle") return "更新 LogSentry";
     if (action == "latest") return "查看上次报告";
     if (action == "schedule") return "修改检查周期";
     if (action == "config_patch") return "调整日志采集";
@@ -1607,6 +1749,26 @@ class GatewayStore {
 
     void queue(const Command &command) {
         std::lock_guard<std::mutex> guard(mutex_);
+        insert_command(command);
+    }
+
+    void queue_batch(const std::vector<Command> &commands) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (sqlite3_exec(database_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
+            throw std::runtime_error("cannot start batch");
+        try {
+            for (const auto &command : commands)
+                insert_command(command);
+            if (sqlite3_exec(database_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK)
+                throw std::runtime_error("cannot commit batch");
+        } catch (...) {
+            sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
+            throw;
+        }
+    }
+
+  private:
+    void insert_command(const Command &command) {
         sqlite3_stmt *statement = nullptr;
         prepare(statement, "INSERT INTO commands(command_id,server_id,parent_id,payload,state,created_at,expires_at) "
                            "VALUES(?1,?2,?3,?4,CASE WHEN ?2='_gateway' THEN 'waiting' ELSE 'queued' END,?5,?6)");
@@ -1616,15 +1778,28 @@ class GatewayStore {
         bind_text(statement, 4, json(command).dump());
         sqlite3_bind_int64(statement, 5, unix_now());
         sqlite3_bind_int64(statement, 6, command.expires_at.empty() ? unix_now() + 120 : unix_time(command.expires_at));
-        step_done(statement);
+        const auto rc = sqlite3_step(statement);
         sqlite3_finalize(statement);
+        if (rc != SQLITE_DONE)
+            throw std::runtime_error("cannot queue command");
     }
 
+    void expire_updates() {
+        if (sqlite3_exec(database_,
+            "UPDATE commands SET state=CASE WHEN state='updating' THEN 'unknown' ELSE 'expired' END "
+            "WHERE state IN ('queued','leased','updating') AND expires_at<=strftime('%s','now');"
+            "UPDATE commands SET state='cancelled' WHERE state='queued' AND "
+            "(json_extract(payload,'$.action')='update' OR (json_extract(payload,'$.action')='update_bundle' AND "
+            "parent_id IN (SELECT parent_id FROM commands WHERE state IN ('expired','failed','cancelled','unknown'))));",
+            nullptr, nullptr, nullptr) != SQLITE_OK)
+            throw std::runtime_error("cannot expire commands");
+    }
+
+  public:
     std::optional<Command> poll_command(const std::string &server_id) {
         std::lock_guard<std::mutex> guard(mutex_);
         const auto now = unix_now();
-        sqlite3_exec(database_, "UPDATE commands SET state='expired' WHERE state IN ('queued','leased') AND expires_at <= strftime('%s','now')",
-                     nullptr, nullptr, nullptr);
+        expire_updates();
         sqlite3_stmt *active = nullptr;
         prepare(active, "SELECT COUNT(*) FROM commands WHERE state='leased' AND leased_until > ?1");
         sqlite3_bind_int64(active, 1, now);
@@ -1633,8 +1808,17 @@ class GatewayStore {
         if (active_count >= 3)
             return std::nullopt;
         sqlite3_stmt *statement = nullptr;
-        prepare(statement, "SELECT command_id,payload FROM commands WHERE server_id=?1 AND "
+        prepare(statement, "SELECT command_id,payload FROM commands c WHERE server_id=?1 AND "
                            "EXISTS(SELECT 1 FROM servers WHERE server_id=?1 AND enabled=1) AND "
+                           "NOT EXISTS(SELECT 1 FROM commands w WHERE w.server_id=c.server_id AND w.state='updating') AND "
+                           "json_extract(c.payload,'$.action')!='update' AND "
+                           "(json_extract(c.payload,'$.action')!='update_bundle' OR (expires_at>?2+45 AND "
+                           "NOT EXISTS(SELECT 1 FROM commands p WHERE p.parent_id=c.parent_id AND "
+                           "p.state!='complete' AND json_extract(p.payload,'$.args.wave')<json_extract(c.payload,'$.args.wave')) "
+                           "AND EXISTS(SELECT 1 FROM servers s WHERE s.server_id=c.server_id AND "
+                           "s.fingerprint=json_extract(c.payload,'$.args.fingerprint') AND "
+                           "json_extract(s.last_status,'$.bundle1.current.manifest_sha256')="
+                           "json_extract(c.payload,'$.args.source.manifest_sha256')))) AND "
                            "((state='queued') OR (state='leased' AND leased_until <= ?2)) AND expires_at > ?2 "
                            "ORDER BY created_at LIMIT 1");
         bind_text(statement, 1, server_id);
@@ -1686,15 +1870,23 @@ class GatewayStore {
         const auto state = column_text(lookup, 3);
         const auto payload = column_text(lookup, 4);
         sqlite3_finalize(lookup);
-        if (command_server != value.server_id || expires_at <= unix_now() ||
-            (state != "queued" && state != "leased"))
+        if (command_server != value.server_id || expires_at <= unix_now())
             return false;
         original = json::parse(payload).get<Command>();
+        if (original.action == "update_bundle" && value.status == "accepted") {
+            if (value.key_id != original.args.at("node_key_id") ||
+                value.data.at("manifest_sha256") != original.args.at("target").at("manifest_sha256"))
+                return false;
+            if (state == "updating")
+                return true;
+        }
+        if (state != "queued" && state != "leased")
+            return false;
         sqlite3_stmt *statement = nullptr;
         prepare(statement, "UPDATE commands SET state=?1,result=?2,leased_until=0,"
-                          "expires_at=CASE WHEN ?1='updating' THEN ?5+3600 ELSE expires_at END WHERE command_id=?3 AND "
+                          "expires_at=CASE WHEN ?1='updating' THEN expires_at+120 ELSE expires_at END WHERE command_id=?3 AND "
                           "server_id=?4 AND state IN ('queued','leased') AND expires_at > ?5");
-        bind_text(statement, 1, original.action == "update" ? (value.status == "accepted" ? "updating" : "failed") :
+        bind_text(statement, 1, original.action == "update_bundle" ? (value.status == "accepted" ? "updating" : "failed") :
                   value.status == "ok" || value.status == "accepted" ? "complete" : "failed");
         bind_text(statement, 2, json(value).dump().substr(0, control::max_message_bytes));
         bind_text(statement, 3, value.command_id);
@@ -1724,7 +1916,15 @@ class GatewayStore {
     std::optional<Command> take_gateway_update(bool &cancel) {
         std::lock_guard<std::mutex> guard(mutex_);
         sqlite3_stmt *st = nullptr;
-        prepare(st, "SELECT g.payload,g.expires_at<=?1 OR EXISTS(SELECT 1 FROM commands n WHERE "
+        expire_updates();
+        prepare(st, "SELECT g.payload,g.expires_at<=?1+45 OR json_extract(g.payload,'$.action')!='update_bundle' "
+                    "OR EXISTS(SELECT 1 FROM commands n LEFT JOIN servers s ON s.server_id=n.server_id "
+                    "WHERE n.parent_id=g.parent_id AND n.server_id!='_gateway' AND n.state='complete' AND "
+                    "(s.enabled IS NOT 1 OR s.fingerprint!=json_extract(n.payload,'$.args.fingerprint') OR "
+                    "COALESCE(strftime('%s',s.last_seen),0)+60<?1 OR "
+                    "json_extract(s.last_status,'$.bundle1.current.manifest_sha256') IS NOT "
+                    "json_extract(n.payload,'$.args.target.manifest_sha256'))) "
+                    "OR EXISTS(SELECT 1 FROM commands n WHERE "
                     "n.parent_id=g.parent_id AND n.server_id!='_gateway' AND n.state!='complete' AND "
                     "(n.state NOT IN ('queued','leased','updating') OR n.expires_at<=?1)),"
                     "EXISTS(SELECT 1 FROM commands n WHERE n.parent_id=g.parent_id AND "
@@ -1743,7 +1943,7 @@ class GatewayStore {
         auto cmd = json::parse(payload).get<Command>();
         prepare(st, "UPDATE commands SET state=?1,expires_at=?2 WHERE command_id=?3");
         bind_text(st, 1, cancel ? "cancelled" : "updating");
-        sqlite3_bind_int64(st, 2, unix_now() + 3600);
+        sqlite3_bind_int64(st, 2, unix_time(cmd.expires_at) + 120);
         bind_text(st, 3, cmd.command_id);
         step_done(st);
         sqlite3_finalize(st);
@@ -1754,7 +1954,7 @@ class GatewayStore {
         std::lock_guard<std::mutex> guard(mutex_);
         sqlite3_stmt *st = nullptr;
         prepare(st, "SELECT 1 FROM commands WHERE state IN ('queued','leased','waiting','updating') "
-                    "AND expires_at>?1 AND json_extract(payload,'$.action')='update' LIMIT 1");
+                    "AND expires_at>?1 AND json_extract(payload,'$.action')='update_bundle' LIMIT 1");
         sqlite3_bind_int64(st, 1, unix_now());
         bool busy = sqlite3_step(st) == SQLITE_ROW;
         sqlite3_finalize(st);
@@ -1767,20 +1967,53 @@ class GatewayStore {
             return {};
         std::lock_guard<std::mutex> guard(mutex_);
         sqlite3_stmt *statement = nullptr;
-        prepare(statement, "SELECT json_extract(payload,'$.requested_by') FROM commands WHERE server_id=?1 "
-                           "AND command_id=?2 AND state='updating' AND "
-                           "(?3='failed' OR json_extract(payload,'$.args.commit')=?4)");
+        prepare(statement, "SELECT payload FROM commands WHERE server_id=?1 AND command_id=?2 "
+                           "AND state='updating' AND expires_at>strftime('%s','now')");
         const auto id = status.value("update_task", "");
         bind_text(statement, 1, server);
         bind_text(statement, 2, id);
-        bind_text(statement, 3, phase);
-        bind_text(statement, 4, status.value("build", ""));
-        const auto admin = sqlite3_step(statement) == SQLITE_ROW ? column_text(statement, 0) : "";
+        const auto payload = sqlite3_step(statement) == SQLITE_ROW ? column_text(statement, 0) : "";
         sqlite3_finalize(statement);
+        if (payload.empty())
+            return {};
+        const auto cmd = json::parse(payload).get<Command>();
+        if (cmd.action != "update_bundle")
+            return {};
+        if (phase == "done") {
+            const auto &target = cmd.args.at("target");
+            const auto &installed = status.at("bundle1").at("current");
+            if (status.at("build") != target.at("sha") || status.at("version") != target.at("version") ||
+                installed.at("platform") != cmd.args.at("platform") ||
+                installed.at("package_sha256") != cmd.args.at("package_sha256"))
+                return {};
+            for (auto key : {"sha", "version", "manifest_sha256", "build_seq", "recipe"})
+                if (target.at(key) != installed.at(key))
+                    return {};
+            if (server != "_gateway") {
+                const auto receipt = status.at("receipt").get<CommandResult>();
+                if (receipt.command_id != id || receipt.server_id != server ||
+                    receipt.key_id != cmd.args.at("node_key_id") ||
+                    receipt.code != "bundle_committed" || receipt.status != "ok" ||
+                    receipt.data.at("target") != target ||
+                    receipt.data.at("package_sha256") != installed.at("package_sha256"))
+                    return {};
+                const auto age = unix_now() - unix_time(receipt.finished_at);
+                if (receipt.finished_at.size() != 20 || age > 120 || age < -60) {
+                    prepare(statement, "UPDATE commands SET state='unknown',result=?1 WHERE command_id=?2");
+                    bind_text(statement, 1, json(receipt).dump());
+                    bind_text(statement, 2, id);
+                    step_done(statement);
+                    sqlite3_finalize(statement);
+                    return {};
+                }
+            }
+        }
+        const auto &admin = cmd.requested_by;
         if (!admin.empty()) {
-            prepare(statement, "UPDATE commands SET state=?1 WHERE command_id=?2");
+            prepare(statement, "UPDATE commands SET state=?1,result=?3 WHERE command_id=?2");
             bind_text(statement, 1, phase == "done" ? "complete" : "failed");
             bind_text(statement, 2, id);
+            bind_text(statement, 3, status.dump());
             step_done(statement);
             sqlite3_finalize(statement);
         }
@@ -1834,7 +2067,7 @@ class GatewayStore {
         prepare(statement, "INSERT INTO pending_approval(administrator,payload,expires_at) VALUES(?1,?2,?3) "
                            "ON CONFLICT(administrator) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at");
         bind_text(statement, 1, administrator);
-        bind_text(statement, 2, payload.dump().substr(0, 128 * 1024));
+        bind_text(statement, 2, payload.dump());
         sqlite3_bind_int64(statement, 3, unix_now() + 300);
         step_done(statement);
         sqlite3_finalize(statement);
@@ -1908,10 +2141,12 @@ class GatewayStore {
         prepare(statement,
             "SELECT strftime('%m-%d %H:%M',created_at,'unixepoch'),server_id,"
             "json_extract(payload,'$.action'),json_extract(payload,'$.requested_by'),"
-            "state,command_id,expires_at FROM commands WHERE ?1='/auditlog' OR "
+            "state,command_id,expires_at,(SELECT json_extract(s.last_status,'$.update_phase') FROM servers s "
+            "WHERE s.server_id=commands.server_id AND json_extract(s.last_status,'$.update_task')=commands.command_id) "
+            "FROM commands WHERE ?1='/auditlog' OR "
             "(json_extract(payload,'$.requested_by')=?2 AND ("
             "(?1='/pending' AND state IN ('queued','leased','waiting','updating') AND expires_at>?3) OR "
-            "(?1='/failed' AND (state IN ('failed','expired') OR "
+            "(?1='/failed' AND (state IN ('failed','expired','cancelled','unknown') OR "
             "(state IN ('queued','leased','waiting','updating') AND expires_at<=?3))))) ORDER BY rowid DESC LIMIT 10");
         bind_text(statement, 1, view);
         bind_text(statement, 2, administrator);
@@ -1924,13 +2159,18 @@ class GatewayStore {
                 state = "expired";
             const auto label = state == "waiting" ? "等待其他机器更新完成" : state == "queued" ? "等待机器接收" : state == "leased" ? "已接收" :
                 state == "failed" ? "失败" : state == "expired" ? "已过期" : state == "cancelled" ? "已取消" :
-                state == "updating" ? "更新中" : action == "uninstall" ? "已安排卸载" : "已完成";
+                state == "unknown" ? "结果待核实" : state == "updating" ? "更新中" : action == "uninstall" ? "已安排卸载" : "已完成";
             result += "\n" + column_text(statement, 0) + "  " + column_text(statement, 1) +
                       " · " + action_name(action) + " · " + label;
+            if (state == "updating") {
+                const auto phase = column_text(statement, 7);
+                result += phase == "verifying" ? " · 验证发布包" : phase == "draining" ? " · 等待审计结束" :
+                          " · 等待新版心跳";
+            }
             if (view == "/auditlog")
                 result += " · 管理员 " + column_text(statement, 3);
-            if (state == "failed" && action == "update")
-                result += "\nsudo journalctl -u logsentry-update.service -n 50 --no-pager";
+            if ((state == "failed" || state == "unknown") && action == "update_bundle")
+                result += "\nsudo journalctl -u 'logsentry-update@*.service' -n 50 --no-pager";
             else if (state == "failed")
                 result += "\nsudo logsentryctl logs " + column_text(statement, 5);
         }
@@ -1943,7 +2183,6 @@ class GatewayStore {
         audit_locked(actor, event, detail);
     }
 
-  private:
     static std::int64_t unix_time(const std::string &value) {
         if (value.size() < 20)
             return unix_now() + 120;
@@ -1955,6 +2194,7 @@ class GatewayStore {
         return static_cast<std::int64_t>(timegm(&tm));
     }
 
+  private:
     static std::string column_text(sqlite3_stmt *statement, int column) {
         const auto *text = sqlite3_column_text(statement, column);
         return text ? reinterpret_cast<const char *>(text) : std::string();
@@ -2323,20 +2563,16 @@ class GatewayApp {
         : config_(std::move(config)),
           store_(config_.data_dir / "gateway.sqlite3"),
           telegram_(load_gateway_token(config_.bot_token_file)) {
-        const auto servers = control::load_gateway_servers(config_.server_registry);
-        store_.import_servers(servers);
+        if (!fs::exists("/opt/logsentry/maintenance"))
+            store_.import_servers(control::load_gateway_servers(config_.server_registry));
     }
 
     void advance_gateway_update() {
-        std::ifstream progress("/usr/share/logsentry/update-state");
-        std::string task, phase;
-        if (progress >> task >> phase) {
-            auto owner = store_.finish_update("_gateway", {{"update_task", task}, {"update_phase", phase},
-                                                          {"build", LOGSENTRY_BUILD_ID}});
-            if (!owner.empty())
-                send_text(std::stoll(owner), phase == "done" ? "网关更新成功，已恢复服务。" :
-                          "网关更新失败，请查看 /failed。");
-        }
+        const auto status = local_status();
+        const auto owner = store_.finish_update("_gateway", status);
+        if (!owner.empty())
+            send_text(std::stoll(owner), status.at("update_phase") == "done" ? "网关更新成功，已恢复服务。" :
+                      "网关更新失败，请查看 /failed。");
         bool cancel = false;
         const auto cmd = store_.take_gateway_update(cancel);
         if (!cmd)
@@ -2350,6 +2586,8 @@ class GatewayApp {
             auto reply = json::parse(broker_request("/run/logsentry-control/broker.sock", *cmd));
             if (reply.value("status", "") != "accepted")
                 throw std::runtime_error("gateway update rejected");
+            if (!json::parse(broker_request("/run/logsentry-control/broker.sock", *cmd, {}, true)).value("ok", false))
+                throw std::runtime_error("gateway acknowledgement rejected");
         } catch (...) {
             store_.finish_update("_gateway", {{"update_task", cmd->command_id}, {"update_phase", "failed"}});
             send_text(chat, "网关未能启动更新，请在网关查看 logsentryctl logs。");
@@ -2359,6 +2597,10 @@ class GatewayApp {
     }
 
     void poll_once() {
+        if (fs::exists("/opt/logsentry/maintenance")) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            return;
+        }
         refresh_registry();
         advance_gateway_update();
         if (!menu_registered_) {
@@ -2411,7 +2653,9 @@ class GatewayApp {
 
     void handle_agent(SSL *ssl) {
         try {
-            refresh_registry();
+            const bool maintenance = fs::exists("/opt/logsentry/maintenance");
+            if (!maintenance)
+                refresh_registry();
             const auto request = read_http_request(ssl);
             const auto body = json::parse(request.body);
             if (!body.is_object())
@@ -2424,6 +2668,10 @@ class GatewayApp {
             if (server.fingerprint.empty() || actual_fingerprint != server.fingerprint ||
                 body.value("fingerprint", "") != actual_fingerprint)
                 throw std::runtime_error("client certificate does not match server registry");
+            if (request.path == "/v1/agent/heartbeat" && body.value("probe", false))
+                return write_http_response(ssl, 200, {{"ok", true}});
+            if (maintenance)
+                return write_http_response(ssl, 503, {{"status", "maintenance"}});
             if (request.path == "/v1/agent/poll") {
                 const auto command = store_.poll_command(server_id);
                 write_http_response(ssl, 200, {{"schema_version", 1},
@@ -2440,13 +2688,16 @@ class GatewayApp {
                                   nullptr, 0, NI_NUMERICHOST))
                     throw std::runtime_error("cannot determine agent IP");
                 status["peer_ip"] = ip;
+                if (status.value("update_phase", "") == "done" && status.contains("bundle1"))
+                    control::validate_result_shape(status.at("receipt").get<CommandResult>(),
+                                                   server_id, server.node_public_key);
                 store_.heartbeat(server_id, status);
                 const auto owner = store_.finish_update(server_id, status);
                 if (!owner.empty()) {
                     const auto ok = status.value("update_phase", "") == "done";
                     const auto message = control::server_label(server) + (ok ?
                         "\n更新完成，当前版本 " + version_label(status) :
-                        "\n更新失败，请在目标机器运行\nsudo journalctl -u logsentry-update.service -n 50 --no-pager");
+                        "\n更新失败，请在目标机器运行\nsudo journalctl -u 'logsentry-update@*.service' -n 50 --no-pager");
                     std::lock_guard<std::mutex> guard(reply_mutex_);
                     if (replies_.size() < 512)
                         replies_.push_back({std::stoll(owner), message, json()});
@@ -2461,7 +2712,10 @@ class GatewayApp {
                 if (!store_.result(result, original))
                     throw std::runtime_error("command result does not match an active command");
                 reply_to_admin(server, original, result);
-                write_http_response(ssl, 200, {{"ok", true}});
+                json response = {{"ok", true}};
+                if (original.action == "update_bundle" && result.status == "accepted")
+                    response["bundle_ack"] = original.command_id;
+                write_http_response(ssl, 200, response);
             } else if (request.path == "/v1/agent/notification") {
                 const auto notification = body.value("notification", json::object());
                 if (!notification.is_object() || notification.dump().size() > 32 * 1024)
@@ -2552,8 +2806,8 @@ class GatewayApp {
                 else if (result.code == "timeout")
                     text += "\n任务超时。";
                 text += "\n在目标机器查看此任务的日志：\nsudo logsentryctl logs " + command.command_id;
-            } else if (command.action == "update")
-                text += "已启动后台更新，正在下载、编译和自检。完成后会在这里通知，可用 /pending 查看进度。";
+            } else if (command.action == "update_bundle")
+                text += "已受理，正在验证签名发布包。完成后会在这里通知，可用 /pending 查看进度。";
             else if (command.action == "uninstall")
                 text += "机器已接收请求，约 30 秒后开始卸载。配置和报告会保留。卸载后无法回传完成状态。";
             else if (command.action == "status")
@@ -2838,16 +3092,15 @@ class GatewayApp {
 
     void queue_batch(const std::vector<Command> &commands, const std::string &administrator,
                     const std::string &totp, std::int64_t chat_id) {
-        if (!commands.empty() && commands.front().action == "update" && store_.update_busy())
+        if (!commands.empty() && commands.front().action == "update_bundle" && store_.update_busy())
             throw std::runtime_error("another update is active");
         const auto approved = approve_batch(commands, administrator, totp);
         if (!approved)
             throw std::runtime_error("approval service rejected batch");
-        for (const auto &command : *approved)
-            store_.queue(command);
+        store_.queue_batch(*approved);
         store_.audit("tg:" + administrator, "batch_queued",
                      approved->front().parent_id + ":" + std::to_string(approved->size()));
-        if (approved->front().action == "update")
+        if (approved->front().action == "update_bundle")
             send_text(chat_id, approved->back().server_id == "_gateway"
                 ? (approved->size() == 1 ? "已确认更新网关。" : "已安排更新，其他机器全部成功后再更新网关。")
                 : "已安排 " + std::to_string(approved->size()) + " 台机器更新，等待各机领取。");
@@ -2910,7 +3163,12 @@ class GatewayApp {
         const auto version = status.value("version", "");
         if (version.empty())
             return "尚未上报版本";
-        return version.substr(0, 24) + " · " + status.value("build", "local").substr(0, 8);
+        std::string label = version.substr(0, 24) + " · " + status.value("build", "local").substr(0, 12);
+        if (!status.contains("bundle1"))
+            return label + " · 需接入";
+        const auto &slot = status.at("bundle1").at("current");
+        return label + " · b" + slot.at("build_seq").dump() + "-r" + slot.at("recipe").dump() +
+               " · " + slot.value("manifest_sha256", "").substr(0, 12);
     }
 
     void show_versions(std::int64_t chat_id, std::size_t first = 0) {
@@ -2921,7 +3179,7 @@ class GatewayApp {
         for (auto i = first; i < end; ++i) {
             const auto &s = servers[i];
             text += "\n" + control::server_label(s) + "\n" + version_label(s.last_status) + "  " + s.last_seen;
-            if (s.last_status.contains("build"))
+            if (s.last_status.contains("bundle1"))
                 rows.push_back(json::array({button("更新 " + s.server_id, store_.new_handle({
                     {"action", "update"}, {"server_id", s.server_id}, {"fingerprint", s.fingerprint}}))}));
         }
@@ -2930,7 +3188,7 @@ class GatewayApp {
             nav.push_back(button("上一页", store_.new_handle({{"action", "versions"}, {"first", first - 8}})));
         if (end < servers.size())
             nav.push_back(button("下一页", store_.new_handle({{"action", "versions"}, {"first", end}})));
-        text += "\n网关 · " LOGSENTRY_VERSION " · " + std::string(LOGSENTRY_BUILD_ID).substr(0, 8);
+        text += "\n网关 · " + version_label(local_status());
         nav.push_back(button("更新网关", "/update_gateway"));
         nav.push_back(button("更新全部", "/update_all"));
         nav.push_back(button("刷新", "/versions"));
@@ -2938,89 +3196,108 @@ class GatewayApp {
         send_text(chat_id, text + "\n未上报版本的旧机器需要先手动升级一次。", {{"inline_keyboard", rows}});
     }
 
-    void request_update(std::int64_t chat_id, const std::string &target, bool gateway_only = false) {
+    json update_plan(const std::string &target, const std::string &selector, std::string &skipped) {
+        const auto servers = store_.list_servers();
+        const bool gateway = target == "_gateway";
+        const auto *single = target.empty() || gateway ? nullptr : control::resolve_server(servers, target);
+        if (!target.empty() && !gateway && !single)
+            throw std::runtime_error("unknown update target");
+        bool include_gateway = !single;
+        const auto local_cert = fs::exists("/etc/logsentry/tls/node.crt")
+            ? certificate_fingerprint("/etc/logsentry/tls/node.crt") : "";
+        json nodes = json::array();
+        std::set<std::string> seen;
+        for (const auto &s : servers) {
+            if (single && &s != single)
+                continue;
+            if (s.fingerprint == local_cert) {
+                include_gateway = true;
+                continue;
+            }
+            if (s.last_seen.empty() || !s.last_status.contains("bundle1") ||
+                unix_now() - GatewayStore::unix_time(s.last_seen) > 90 ||
+                s.last_status.value("protocol_version", 0) != 1) {
+                skipped += "\n" + s.server_id + (s.last_seen.empty() ? " · 无心跳" :
+                    !s.last_status.contains("bundle1") ? " · 需接入" : " · 离线或协议不兼容");
+                continue;
+            }
+            if (gateway)
+                continue;
+            if (!seen.insert(s.fingerprint).second)
+                throw std::runtime_error("duplicate certificate");
+            nodes.push_back({{"server_id", s.server_id}, {"fingerprint", s.fingerprint},
+                             {"node_key_id", control::key_id(s.node_public_key)}, {"tags", s.tags},
+                             {"bundle1", s.last_status.at("bundle1")}});
+        }
+        if (include_gateway) {
+            const auto local = local_status();
+            if (!local.contains("bundle1"))
+                skipped += "\n网关 · 需接入";
+            else
+                nodes.push_back({{"server_id", "_gateway"}, {"node_key_id", control::key_id(config_.controller_public_key)},
+                                 {"fingerprint", certificate_fingerprint(config_.tls_certificate)},
+                                 {"bundle1", local.at("bundle1")}});
+        }
+        if (!skipped.empty() || nodes.empty())
+            return {};
+        if (nodes.size() > 50) {
+            skipped = "超过 50 台，请拆批更新。";
+            return {};
+        }
+        return json::parse(run_fixed_program("/usr/bin/python3",
+            {"-I", "-B", "/usr/libexec/logsentry-update/switch.py", "preview", selector, nodes.dump()}, 35));
+    }
+
+    void request_update(std::int64_t chat_id, const std::string &target, const std::string &selector = "stable") {
         if (store_.update_busy()) {
             send_text(chat_id, "已有更新进行中，请用 /pending 查看。");
             return;
         }
-        const auto servers = store_.list_servers();
-        const auto *single = target.empty() ? nullptr : control::resolve_server(servers, target);
-        if (!target.empty() && !single) {
-            send_text(chat_id, "无法确定目标，请在 /versions 选择机器。");
+        json plan;
+        std::string skipped;
+        try {
+            plan = update_plan(target, selector, skipped);
+        } catch (...) {
+            send_text(chat_id, "无法核验发布目录、版本或机器身份，未安排更新。请检查接入状态和网关日志。");
             return;
         }
-        std::string commit;
-        try {
-            commit = run_fixed_program("/usr/bin/python3", {"-I", "/opt/logsentry/admin/update-node.py", "latest"}, 18);
-            if (commit.size() != 41 || commit.back() != '\n' ||
-                commit.find_first_not_of("0123456789abcdef") != 40)
-                throw std::runtime_error("invalid revision");
-            commit.pop_back();
-        } catch (...) {
-            send_text(chat_id, "网关无法确认公开版 main 的提交，未安排更新。请在网关运行\n"
-                               "sudo -u logsentry-gateway /usr/bin/python3 -I /opt/logsentry/admin/update-node.py latest\n"
-                               "查看 GitHub 访问错误。");
+        if (!skipped.empty()) {
+            send_text(chat_id, "以下机器尚未就绪，未安排本批更新。" + skipped);
             return;
         }
         const auto admin = std::to_string(chat_id);
         const auto batch = control::new_id();
         std::vector<Command> commands;
-        std::string names;
-        unsigned current = 0, skipped = 0;
-        bool include_gateway = !single;
-        const auto local_cert = fs::exists("/etc/logsentry/tls/node.crt")
-            ? certificate_fingerprint("/etc/logsentry/tls/node.crt") : "";
-        for (const auto &server : servers) {
-            if (gateway_only || (single && &server != single))
+        std::string text = plan.at("summary");
+        for (const auto &node : plan.at("nodes")) {
+            const auto id = node.value("server_id", "");
+            text += "\n" + id + " · " + node.value("label", "");
+            if (!node.contains("args"))
                 continue;
-            if (server.fingerprint == local_cert) {
-                include_gateway = true;
-                continue;
-            }
-            if (!server.last_status.contains("build")) {
-                ++skipped;
-                continue;
-            }
-            if (server.last_status.at("build") == commit) {
-                ++current;
-                continue;
-            }
-            if (commands.size() == 50) {
-                send_text(chat_id, "本次超过 50 台，请通过 /versions 分别更新。");
-                return;
-            }
-            auto command = control::make_command(server.server_id, "update",
-                {{"node_key_id", control::key_id(server.node_public_key)}, {"commit", commit}}, admin, "totp", 600);
-            command.parent_id = batch;
-            names += (names.empty() ? "" : "、") + server.server_id;
-            commands.push_back(std::move(command));
+            auto cmd = control::make_command(id, "update_bundle", node.at("args"), admin, "totp",
+                                             id == "_gateway" ? 4500 : 600);
+            cmd.parent_id = batch;
+            cmd.args["window_start"] = cmd.issued_at;
+            cmd.args["window_end"] = cmd.expires_at;
+            control::validate_unsigned_command_shape(cmd);
+            commands.push_back(std::move(cmd));
         }
-        if (include_gateway && commit != LOGSENTRY_BUILD_ID) {
-            if (commands.size() >= 50) {
-                send_text(chat_id, "含网关超过 50 台，请先分别更新部分机器。");
-                return;
-            }
-            auto self = control::make_command("_gateway", "update",
-                {{"node_key_id", control::key_id(config_.controller_public_key)}, {"commit", commit}},
-                admin, "totp", 4500);
-            self.parent_id = batch;
-            names += commands.empty() ? "网关" : "，全部成功后最后更新网关";
-            commands.push_back(std::move(self));
-        } else if (include_gateway)
-            ++current;
-        std::string text = "公开版 main · " + commit.substr(0, 12) + "\n已是最新版 " +
-            std::to_string(current) + " 台，未上报版本 " + std::to_string(skipped) + " 台。";
         if (commands.empty()) {
-            send_text(chat_id, text + "\n没有可更新的机器。旧版需先手动升级一次。");
+            send_text(chat_id, text + "\n全部已安装，无需切换。");
             return;
         }
-        if (names.size() > 3000) {
-            send_text(chat_id, "目标列表过长，请分别更新。");
-            return;
+        store_.set_pending_payload(admin, {{"kind", "batch_update"}, {"commands", commands},
+            {"target", target}, {"selector", selector}, {"plan_digest", sha256_hex(plan.dump())}});
+        while (text.size() > 3400) {
+            const auto cut = text.rfind('\n', 3400);
+            if (cut == std::string::npos || !cut)
+                throw std::runtime_error("invalid update preview");
+            send_text(chat_id, text.substr(0, cut));
+            text.erase(0, cut + 1);
         }
-        store_.set_pending_payload(admin, {{"kind", "batch_update"}, {"commands", commands}});
-        send_text(chat_id, text + "\n将更新 " + std::to_string(commands.size()) + " 台机器\n" + names +
-            "\n保留配置和数据，服务会短暂重启。请在 5 分钟内回复 6 位动态码，放弃请发送 /cancel。");
+        const bool rollback = selector.rfind("rollback/", 0) == 0;
+        send_text(chat_id, text + "\n仅切换程序，保留配置和数据。5 分钟内回复" +
+            (rollback ? "「回退 6位新动态码」" : "新的 6 位动态码") + "，或 /cancel。");
     }
 
     json server_keyboard(const control::GatewayServer &server) {
@@ -3301,7 +3578,8 @@ class GatewayApp {
             return;
         }
         const bool explicit_target = text.rfind("卸载 ", 0) == 0 || text.rfind("移除 ", 0) == 0;
-        const auto code = explicit_target ? text.substr(text.rfind(' ') + 1) : text;
+        const bool rollback = text.rfind("回退 ", 0) == 0;
+        const auto code = (explicit_target || rollback) ? text.substr(text.rfind(' ') + 1) : text;
         if (explicit_target || (code.size() == 6 &&
             std::all_of(code.begin(), code.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; }))) {
             delete_message(chat_id, message.value("message_id", 0LL));
@@ -3310,7 +3588,10 @@ class GatewayApp {
                 const auto action = pending->value("action", "");
                 const bool remove = action == "remove";
                 const bool uninstall = action == "uninstall";
-                if (action == "log_path" || explicit_target != (uninstall || remove) || (explicit_target &&
+                const bool needs_rollback = pending->value("kind", "") == "batch_update" &&
+                    pending->value("selector", "").rfind("rollback/", 0) == 0;
+                if (rollback != needs_rollback || (rollback && text != "回退 " + code) ||
+                    action == "log_path" || explicit_target != (uninstall || remove) || (explicit_target &&
                     (text != (remove ? "移除 " : "卸载 ") + pending->value("server_id", "") + " " + code ||
                      code.size() != 6 || code.find_first_not_of("0123456789") != std::string::npos))) {
                     send_text(chat_id, "确认内容和待办不符，未执行。请用 /pending 核对，或用 /cancel 取消。");
@@ -3320,13 +3601,16 @@ class GatewayApp {
                     const auto administrator = std::to_string(user_id);
                     if (pending->is_object() && pending->contains("commands")) {
                         const auto commands = pending->at("commands").get<std::vector<Command>>();
-                        for (const auto &cmd : commands) {
-                            control::GatewayServer current;
-                            if (cmd.action == "update" && cmd.server_id != "_gateway" && (!store_.find_server(cmd.server_id, current) ||
-                                cmd.args.at("node_key_id") != control::key_id(current.node_public_key)))
-                                throw std::runtime_error("update target changed");
+                        if (pending->value("kind", "") == "batch_update") {
+                            std::string skipped;
+                            const auto plan = update_plan(pending->at("target"), pending->at("selector"), skipped);
+                            if (!skipped.empty() || sha256_hex(plan.dump()) != pending->at("plan_digest")) {
+                                store_.clear_pending(administrator);
+                                send_text(chat_id, "选版、机器或状态已变更，请重新发起更新。");
+                                return;
+                            }
                         }
-                        queue_batch(commands, administrator, text, chat_id);
+                        queue_batch(commands, administrator, code, chat_id);
                         store_.clear_pending(administrator);
                     } else {
                         const auto command = pending->get<Command>();
@@ -3369,11 +3653,15 @@ class GatewayApp {
         if (text == "/versions" || text == "/update") {
             show_versions(chat_id);
         } else if (text == "/update_gateway") {
-            request_update(chat_id, "", true);
+            request_update(chat_id, "_gateway");
         } else if (text == "/update_all") {
             request_update(chat_id, "");
         } else if (verb == "/update" && text.size() > 8) {
-            request_update(chat_id, text.substr(8));
+            std::istringstream input(text.substr(8));
+            std::string id, selector, extra;
+            if (!(input >> id) || ((input >> selector) && (input >> extra)))
+                return send_text(chat_id, "用法 /update 机器编号 [通道]");
+            request_update(chat_id, id, selector.empty() ? "stable" : selector);
         } else if (verb == "/uninstall" || verb == "/remove") {
             const auto id = text.size() > verb.size() ? text.substr(verb.size() + 1) : "";
             control::GatewayServer target;
@@ -3661,6 +3949,12 @@ int gateway_impl(const fs::path &config_path, bool once) {
             return 0;
         }
         TlsListener listener(config);
+        if (fs::exists("/opt/logsentry/maintenance")) {
+            ::close(connect_unix(config.approval_socket));
+            if (!fs::is_socket("/run/logsentry-control/broker.sock"))
+                throw std::runtime_error("broker socket unavailable");
+            atomic_write_text("/run/logsentry-gateway/probe-" + std::to_string(::getpid()), "ok", 0600);
+        }
         std::atomic_bool stop{false};
         std::thread telegram_thread([&]() {
             while (!stop.load()) {

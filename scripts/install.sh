@@ -27,6 +27,10 @@ for required in install chown chmod getent groupadd useradd usermod gpasswd syst
 
 build_dir=${1:-build}
 require_root_environment
+if test -e /opt/logsentry/current || test -L /opt/logsentry/current || test -e /opt/logsentry/maintenance; then
+  echo "bundle installation detected; use the signed updater" >&2
+  exit 1
+fi
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 case "$build_dir" in
   /*) build_path=$build_dir ;;
@@ -77,7 +81,8 @@ for control_binary in logsentry-control logsentry-gatewayd logsentry-approvald \
   install -o root -g root -m 0755 "$build_path/$control_binary" "/usr/bin/$control_binary"
 done
 install -o root -g root -m 0755 "$root/scripts/logsentryctl" /usr/bin/logsentryctl
-test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry 2.4.3" || {
+version=$(sed -n 's/^project(logsentry VERSION \([0-9.]*\) LANGUAGES CXX)$/\1/p' "$root/CMakeLists.txt")
+test -n "$version" && test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry $version" || {
   echo 'installed binary version mismatch; rebuild from the current source tree' >&2
   exit 1
 }

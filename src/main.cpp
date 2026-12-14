@@ -1,3 +1,4 @@
+#include "logsentry/build.hpp"
 #include "logsentry/config.hpp"
 #include "logsentry/report.hpp"
 #include "logsentry/credential.hpp"
@@ -458,6 +459,8 @@ void edit_prompt(logsentry::PromptRegistry &registry, const std::string &name) {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (logsentry::print_build_identity(argc, argv))
+        return 0;
     try {
         if (argc < 2) {
             std::cerr << "usage: logsentry "
