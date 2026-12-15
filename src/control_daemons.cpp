@@ -4,6 +4,7 @@
 #include "logsentry/control.hpp"
 #include "logsentry/credential.hpp"
 #include "logsentry/notify.hpp"
+#include "logsentry/report.hpp"
 #include "logsentry/state.hpp"
 
 #include <algorithm>
@@ -2962,6 +2963,7 @@ class GatewayApp {
                                        risk == "high" ? "高" : risk == "critical" ? "极高" : "未知";
                     text += std::string(command.action == "latest" ? "上次检查" : "本次检查") + " · " + data.value("analysis_mode", "fast") + " · 风险等级 " + level +
                             (data.value("status", "") == "complete" ? "" : "（分析未完成）") +
+                            "\n入侵状态 " + intrusion_label(data) +
                             "\n" + data.value("summary", "") + "\n报告编号 " + id;
                 }
             } else

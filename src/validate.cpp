@@ -5,6 +5,8 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <re2/re2.h>
 #include <regex>
 #include <set>
 #include <utility>
@@ -96,13 +98,16 @@ void validate_quality_shape(const json &value) {
     text_array(value["gaps"], "data_quality.gaps", 128, 512);
 }
 
-void validate_summary_contract(const std::string &summary) {
+const std::array<std::string, 5> intrusion_levels{
+    "not_detected", "unknown", "possible", "likely", "confirmed"};
+
+std::string validate_summary_contract(const std::string &summary) {
     static const std::array<std::string, 4> prefixes{
         "未发现入侵。", "可能已被入侵。", "很可能已被入侵。", "已确认被入侵。"};
-    const auto valid_prefix = std::any_of(prefixes.begin(), prefixes.end(), [&](const auto &prefix) {
+    const auto prefix = std::find_if(prefixes.begin(), prefixes.end(), [&](const auto &prefix) {
         return summary.rfind(prefix, 0) == 0;
     });
-    if (!valid_prefix || summary.find('(') != std::string::npos ||
+    if (prefix == prefixes.end() || summary.find('(') != std::string::npos ||
         summary.find(')') != std::string::npos || summary.find("（") != std::string::npos ||
         summary.find("）") != std::string::npos)
         throw ValidationError("summary does not follow the required conclusion contract");
@@ -115,6 +120,7 @@ void validate_summary_contract(const std::string &summary) {
             ++sentences;
     if (sentences == 0 || sentences > 3)
         throw ValidationError("summary must contain at most three sentences");
+    return intrusion_levels[prefix == prefixes.begin() ? 0 : 1 + (prefix - prefixes.begin())];
 }
 
 json quality_json(const DataQuality &quality) {
@@ -145,20 +151,19 @@ void reconcile_data_presence(json &report, const DataQuality &quality) {
     const auto records = collected_records(quality);
     if (records == 0 || !claims_no_auditable_logs(report.value("summary", std::string())))
         return;
-    const auto risk = report.value("risk_level", std::string("none"));
-    const auto conclusion = rank(risk) >= rank("medium") ? "可能已被入侵。" : "未发现入侵。";
-    report["summary"] = std::string(conclusion) + "已采集 " + std::to_string(records) +
+    report["intrusion_status"] = "unknown";
+    report["summary"] = "尚无法判断是否入侵。已采集 " + std::to_string(records) +
                          " 条日志，当前结论基于已保留的日志摘要。请人工复核报告中的证据。";
 }
 
 void validate_finding_shape(const json &finding, const std::set<std::string> &allowed_ids,
                             std::size_t index) {
     const auto where = "findings[" + std::to_string(index) + "]";
-    const std::set<std::string> fields{"title",    "severity",  "confidence",    "category",
-                                       "evidence", "reasoning", "recommendation"};
+    static const std::set<std::string> fields{"title", "severity", "confidence", "category",
+                                              "evidence", "reasoning", "recommendation", "evidence_excerpt"};
     only(finding, fields, where);
     for (const auto &field : fields)
-        if (!finding.contains(field))
+        if (field != "evidence_excerpt" && !finding.contains(field))
             throw ValidationError(where + " is missing " + field);
     text(finding["title"], where + ".title", 512, true);
     text(finding["severity"], where + ".severity", 16, true);
@@ -168,7 +173,9 @@ void validate_finding_shape(const json &finding, const std::set<std::string> &al
     if (!confidence_levels.count(finding["confidence"].get<std::string>()))
         throw ValidationError(where + ".confidence is invalid");
     text(finding["category"], where + ".category", 128, true);
-    text(finding["reasoning"], where + ".reasoning", 4096);
+    text(finding["reasoning"], where + ".reasoning", 4096, true);
+    if (finding.contains("evidence_excerpt"))
+        text(finding["evidence_excerpt"], where + ".evidence_excerpt", 256, true);
     text_array(finding["recommendation"], where + ".recommendation", 16, 512);
     if (!finding["evidence"].is_array() || finding["evidence"].empty() ||
         finding["evidence"].size() > 32)
@@ -184,10 +191,66 @@ void validate_finding_shape(const json &finding, const std::set<std::string> &al
     }
 }
 
-json local_json(const Finding &finding) {
-    json value = finding;
-    value.erase("rule_id");
-    return value;
+// Check only explicit HTTP claims. Unrelated numbers in free text aren't status codes.
+void check_citations(const json &finding, const json &aggregates) {
+    const auto excerpt = finding.value("evidence_excerpt", "");
+    if (rank(finding.at("severity")) >= rank("high") &&
+        (excerpt.size() < 8 || excerpt.find_first_not_of(" \t\n") == std::string::npos))
+        throw ValidationError("high finding requires an evidence_excerpt");
+    static const RE2 status(R"re((?:HTTP/[0-9.]+["\\]*\s+|"?status"?\s*[:=]\s*"?)([1-5]\d\d)\b)re");
+    static const RE2 claim(R"((?:HTTP(?:/[0-9.]+)?|响应码|状态码)[ 为是:：]*([1-5]\d\d)\b)");
+    std::set<std::string> codes;
+    const auto &ids = finding.at("evidence");
+    bool matched = excerpt.empty();
+    for (const auto &row : aggregates) {
+        if (std::find(ids.begin(), ids.end(), row.at("template_id")) == ids.end() ||
+            !row.contains("samples"))
+            continue;
+        for (const auto &value : row.at("samples")) {
+            const auto &sample = value.get_ref<const std::string &>();
+            matched = matched || sample.find(excerpt) != std::string::npos;
+            std::string code;
+            if (RE2::PartialMatch(sample, status, &code))
+                codes.insert(code);
+        }
+    }
+    if (!matched)
+        throw ValidationError("evidence_excerpt does not match a cited sample");
+    if (!codes.empty()) {
+        const auto description = finding.at("title").get<std::string>() + "\n" +
+                                 finding.at("reasoning").get<std::string>();
+        re2::StringPiece rest(description);
+        std::string code;
+        while (RE2::FindAndConsume(&rest, claim, &code))
+            if (!codes.count(code))
+                throw ValidationError("HTTP status conflicts with cited evidence");
+    }
+}
+
+int highest_finding(const json &report, bool model_only = false) {
+    int highest = 0;
+    for (const auto &finding : report.at("findings")) {
+        if (model_only && finding.contains("rule_id"))
+            continue;
+        highest = std::max(highest, rank(finding.at("severity")));
+    }
+    return highest;
+}
+
+void update_rating(json &report) {
+    const auto highest = highest_finding(report);
+    report["risk_level"] = levels[highest];
+    report["needs_attention"] = highest >= rank("medium");
+    report["risk_basis"] = nullptr;
+    for (const auto &f : report.at("findings")) {
+        if (highest && f.at("severity") == report.at("risk_level") &&
+            (report["risk_basis"].is_null() || !f.contains("rule_id"))) {
+            report["risk_basis"] = {{"source", f.contains("rule_id") ? "local" : "model"},
+                                    {"title", f.at("title")}, {"evidence", f.at("evidence")}};
+            if (!f.contains("rule_id"))
+                break;
+        }
+    }
 }
 
 bool same_local_finding(const json &model, const json &local) {
@@ -203,7 +266,7 @@ bool same_local_finding(const json &model, const json &local) {
 
 json validate_report(json report, const std::set<std::string> &evidence_ids,
                      const std::set<std::string> &template_ids, const DataQuality &local_quality,
-                     const std::vector<Finding> &local) {
+                     const std::vector<Finding> &local, const json *aggregates) {
     const std::set<std::string> top{"risk_level",  "needs_attention",     "summary",
                                     "findings",    "normal_observations", "unresolved",
                                     "data_quality"};
@@ -220,7 +283,7 @@ json validate_report(json report, const std::set<std::string> &evidence_ids,
     if (!report["needs_attention"].is_boolean())
         throw ValidationError("needs_attention must be boolean");
     text(report["summary"], "summary", 2000, true);
-    validate_summary_contract(report["summary"].get<std::string>());
+    const auto intrusion = validate_summary_contract(report["summary"].get<std::string>());
     if (!report["findings"].is_array() || report["findings"].size() > 256)
         throw ValidationError("findings must be a bounded array");
     text_array(report["normal_observations"], "normal_observations", 256, 1024);
@@ -232,8 +295,11 @@ json validate_report(json report, const std::set<std::string> &evidence_ids,
 
     std::set<std::string> allowed_ids = evidence_ids;
     allowed_ids.insert(template_ids.begin(), template_ids.end());
-    for (std::size_t i = 0; i < report["findings"].size(); ++i)
+    for (std::size_t i = 0; i < report["findings"].size(); ++i) {
         validate_finding_shape(report["findings"][i], allowed_ids, i);
+        if (aggregates)
+            check_citations(report["findings"][i], *aggregates);
+    }
 
     // This catches action claims in every model-controlled text field, not only
     // inside findings. Local facts are appended below and never scanned as model
@@ -244,18 +310,22 @@ json validate_report(json report, const std::set<std::string> &evidence_ids,
     if (std::regex_search(serialized, executed))
         throw ValidationError("model must not claim that an action was executed");
 
-    int final_rank = rank(report["risk_level"].get<std::string>());
-    for (const auto &finding : report["findings"])
-        final_rank = std::max(final_rank, rank(finding["severity"].get<std::string>()));
+    const auto claimed = report["risk_level"].get<std::string>();
+    const int supported = highest_finding(report);
+    if (rank(claimed) > supported && report["unresolved"].size() < 256)
+        report["unresolved"].push_back("模型总评级 " + claimed + " 超过其列出的发现，已按证据重新评级。");
+    report["intrusion_status"] = intrusion;
+    if (intrusion != "not_detected" &&
+        supported < rank(intrusion == "possible" ? "medium" : "high")) {
+        report["intrusion_status"] = "unknown";
+        report["summary"] = "尚无法判断是否入侵。模型未给出支持该判断的具体发现。请复核原始证据。";
+    }
     for (const auto &finding : local) {
-        const auto value = local_json(finding);
-        if (rank(finding.severity) > final_rank) {
-            final_rank = rank(finding.severity);
-            report["risk_level"] = finding.severity;
-        }
+        const json value = finding;
         bool present = false;
-        for (const auto &model_finding : report["findings"])
+        for (auto &model_finding : report["findings"])
             if (same_local_finding(model_finding, value)) {
+                model_finding = value;
                 present = true;
                 break;
             }
@@ -264,10 +334,9 @@ json validate_report(json report, const std::set<std::string> &evidence_ids,
     }
     if (report["findings"].size() > 256)
         throw ValidationError("local findings exceed the report bound");
-    report["risk_level"] = levels[static_cast<std::size_t>(final_rank)];
+    update_rating(report);
     reconcile_data_presence(report, local_quality);
     report["data_quality"] = quality_json(local_quality);
-    report["needs_attention"] = final_rank >= 2;
     return report;
 }
 
@@ -276,4 +345,76 @@ json validate_report(json report, const std::set<std::string> &evidence_ids,
     return validate_report(std::move(report), evidence_ids, template_ids, DataQuality{}, local);
 }
 
+// A review can supersede a model finding only when every cited record was sampled.
+json review_candidates(const json &report, const json &summary) {
+    std::map<std::string, std::set<std::uint64_t>> sampled;
+    for (const auto &row : summary.at("snippets"))
+        sampled[row.at("template_id").get<std::string>()].insert(row.at("record").get<std::uint64_t>());
+    std::set<std::string> covered;
+    for (const auto &row : summary.at("aggregates")) {
+        const auto id = row.at("template_id").get<std::string>();
+        if (sampled.count(id) && sampled.at(id).size() == row.at("count"))
+            covered.insert(id);
+    }
+    json review = json::array();
+    std::size_t bytes = 0;
+    for (const auto &f : report.at("findings")) {
+        const auto &ids = f.at("evidence");
+        if (f.contains("rule_id") || !std::all_of(ids.begin(), ids.end(),
+                [&](const json &id) { return covered.count(id.get<std::string>()); }))
+            continue;
+        bytes += f.dump().size() + 1;
+        if (bytes > 8192)
+            break;
+        review.push_back(f);
+    }
+    return review;
+}
+
+void merge_report(json &out, const json &next, const json &reviewed) {
+    if (out.is_null()) {
+        out = next;
+        update_rating(out);
+        return;
+    }
+    auto &findings = out.at("findings");
+    if (!reviewed.empty()) {
+        findings.erase(std::remove_if(findings.begin(), findings.end(), [&](const auto &f) {
+            return !f.contains("rule_id") && std::find(reviewed.begin(), reviewed.end(), f) != reviewed.end();
+        }), findings.end());
+    }
+    const auto status = [](const json &r) {
+        return std::find(intrusion_levels.begin(), intrusion_levels.end(),
+                         r.value("intrusion_status", "unknown"));
+    };
+    const bool replaced = !reviewed.empty() &&
+        std::none_of(findings.begin(), findings.end(), [](const auto &f) {
+            return !f.contains("rule_id") && rank(f.at("severity")) >= rank("medium");
+        });
+    // Global rule hits are attached to the first part only. They must not bias summary selection.
+    if (replaced || status(next) > status(out) ||
+        (status(next) == status(out) && highest_finding(next, true) > highest_finding(out, true))) {
+        out["summary"] = next.at("summary");
+        out["intrusion_status"] = next.value("intrusion_status", "unknown");
+    }
+    for (auto key : {"findings", "unresolved", "normal_observations"}) {
+        auto &values = out.at(key);
+        for (const auto &item : next.at(key)) {
+            if (std::find(values.begin(), values.end(), item) != values.end())
+                continue;
+            if (values.size() < 256)
+                values.push_back(item);
+            else if (&values == &findings) {
+                out["findings_truncated"] = true;
+                auto less = [](const json &a, const json &b) {
+                    return rank(a.at("severity")) < rank(b.at("severity"));
+                };
+                auto lowest = std::min_element(values.begin(), values.end(), less);
+                if (less(*lowest, item))
+                    *lowest = item;
+            }
+        }
+    }
+    update_rating(out);
+}
 } // namespace logsentry

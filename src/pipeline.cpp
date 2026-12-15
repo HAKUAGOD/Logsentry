@@ -168,6 +168,8 @@ class AnalysisInput {
     json rows = json::array(), previous;
     std::set<std::string> sampled;
     std::size_t budget, bytes = 0, chunks = 0, records = 0;
+    std::size_t candidates = 0, last_candidate = 0;
+    std::mt19937 sampler;
     bool following = false;
 
     void flush() {
@@ -182,9 +184,22 @@ class AnalysisInput {
     }
     void add(const json &row) {
         const auto size = row.dump().size() + 36;
-        if (rows.size() >= 256 || bytes + size > budget) {
-            if (!deep)
+        if (!deep) {
+            // A bounded reservoir keeps later events eligible when early errors fill the sample.
+            last_candidate = row.at("record");
+            ++candidates;
+            if (rows.size() >= 128 || bytes + size > budget) {
+                const auto slot = sampler() % candidates;
+                if (slot < rows.size()) {
+                    const auto old = rows[slot].dump().size() + 36;
+                    if (bytes - old + size <= budget) {
+                        rows[slot] = row;
+                        bytes = bytes - old + size;
+                    }
+                }
                 return;
+            }
+        } else if (rows.size() >= 256 || bytes + size > budget) {
             flush();
         }
         rows.push_back(row);
@@ -221,8 +236,6 @@ class AnalysisInput {
             } while (start < text.size());
             return;
         }
-        if (rows.size() >= 128 || bytes >= budget)
-            return;
         bool anomaly = false;
         for (const auto &rule : rules)
             if ((rule.kind == "match" || rule.kind == "context") && rule.applies(e.source) &&
@@ -234,7 +247,7 @@ class AnalysisInput {
             --end;
         json row = {{"template_id", id}, {"record", records}, {"samples", {text.substr(0, end)}}};
         const bool adjacent = !previous.is_null() && previous["source"] == e.source;
-        if (anomaly && adjacent && (rows.empty() || rows.back()["record"] != records - 1)) {
+        if (anomaly && adjacent && last_candidate != records - 1) {
             previous.erase("source");
             add(previous);
         }
@@ -254,8 +267,12 @@ class AnalysisInput {
             summary["deep_records"] = records;
             if (chunks)
                 summary["local_only"] = false;
-        } else if (!rows.empty())
+        } else if (!rows.empty()) {
+            std::sort(rows.begin(), rows.end(), [](const json &a, const json &b) {
+                return a.at("record") < b.at("record");
+            });
             summary["snippets"] = std::move(rows);
+        }
     }
     void commit(const std::filesystem::path &run) {
         if (chunks) {
@@ -267,35 +284,6 @@ class AnalysisInput {
 
 int severity_rank(const std::string &s) {
     return s == "critical" ? 4 : s == "high" ? 3 : s == "medium" ? 2 : s == "low" ? 1 : 0;
-}
-void merge_report(json &out, const json &next) {
-    if (out.is_null()) {
-        out = next;
-        return;
-    }
-    if (severity_rank(next.at("risk_level")) > severity_rank(out.at("risk_level"))) {
-        out["risk_level"] = next.at("risk_level");
-        out["needs_attention"] = next.at("needs_attention");
-        out["summary"] = next.at("summary");
-    }
-    for (auto key : {"findings", "unresolved", "normal_observations"}) {
-        auto &values = out[key];
-        for (const auto &item : next.at(key)) {
-            if (std::find(values.begin(), values.end(), item) != values.end())
-                continue;
-            if (values.size() < 256)
-                values.push_back(item);
-            else if (std::string(key) == "findings") {
-                out["findings_truncated"] = true;
-                auto less = [](const json &a, const json &b) {
-                    return severity_rank(a.at("severity")) < severity_rank(b.at("severity"));
-                };
-                auto lowest = std::min_element(values.begin(), values.end(), less);
-                if (less(*lowest, item))
-                    *lowest = item;
-            }
-        }
-    }
 }
 json analyze(const Config &c, const std::string &id, const json &summary, const DataQuality &q,
              const std::vector<Finding> &f, unsigned &completed,
@@ -318,9 +306,11 @@ json analyze(const Config &c, const std::string &id, const json &summary, const 
     const auto chunks = summary.value("chunks", 0U);
     if (!chunks) {
         r = audit_with_llm(c.llm, prompts, summary, q, f, deadline);
-        if (summary.contains("snippets"))
-            merge_report(r, audit_with_llm(c.llm, prompts, {{"aggregates", summary.at("snippets")}},
-                                           q, {}, deadline));
+        if (summary.contains("snippets")) {
+            const auto review = review_candidates(r, summary);
+            const json samples = {{"aggregates", summary.at("snippets")}, {"review", review}};
+            merge_report(r, audit_with_llm(c.llm, prompts, samples, q, {}, deadline), review);
+        }
     }
     for (unsigned i = 0; i < chunks; ++i) {
         const auto file = c.spool_dir / id / "chunks" / (std::to_string(i) + ".json");
@@ -365,6 +355,15 @@ json analyze_and_commit(const Config &c, StateStore &state, const std::string &i
     report["analysis_mode"] = summary.value("analysis_mode", "fast");
     report["job"] = summary.value("job", "default");
     report["chunks"] = summary.value("chunks", 0U);
+    std::uint64_t represented = 0;
+    if (summary.contains("aggregates"))
+        for (const auto &item : summary.at("aggregates"))
+            represented += item.value("count", 0ULL);
+    report["coverage"] = {{"aggregate_records", represented},
+                          {"omitted_records", summary.value("omitted_events", 0ULL)},
+                          {"samples", summary.contains("snippets") ? summary.at("snippets").size() : 0},
+                          {"deep_records", summary.value("deep_records", 0ULL)},
+                          {"completed_chunks", completed}};
     report["instance"] = c.instance;
     report["llm"] = {{"model", c.llm.model}};
     report["run_id"] = id;

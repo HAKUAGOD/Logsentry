@@ -42,6 +42,7 @@ void print_audit_summary(const logsentry::json &report) {
     }
     std::cout << logsentry::json{{"run_id", report.value("run_id", "")},
                                  {"risk_level", report.value("risk_level", "")},
+                                 {"intrusion_status", report.value("intrusion_status", "unknown")},
                                  {"analysis_mode", report.value("analysis_mode", "fast")},
                                  {"status", report.value("status", "")},
                                  {"summary", summary}}.dump() << '\n';
@@ -605,6 +606,7 @@ int main(int argc, char **argv) {
             else
                 std::cout << "status=" << result.value("status", "")
                           << " risk=" << result.value("risk_level", "")
+                          << " intrusion=" << result.value("intrusion_status", "unknown")
                           << " mode=" << result.value("mode", "")
                           << " analysis=" << result.value("analysis_mode", "fast")
                           << " run_id=" << result.value("run_id", "") << '\n';

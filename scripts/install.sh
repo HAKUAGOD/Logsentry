@@ -196,8 +196,12 @@ done
 for p in "$root"/prompts/*.md; do
   name=$(basename "$p")
   refuse_symlink "/etc/logsentry/prompts/$name"
+  current="/etc/logsentry/prompts/$name"
+  previous="/usr/share/logsentry/prompts/$name"
+  if ! test -e "$current" || { test -f "$current" && test -f "$previous" && cmp -s "$current" "$previous"; }; then
+    install -o root -g logsentry -m 0640 "$p" "$current"
+  fi
   install -o root -g root -m 0644 "$p" "/usr/share/logsentry/prompts/$name"
-  test -e "/etc/logsentry/prompts/$name" || install -o root -g logsentry -m 0640 "$p" "/etc/logsentry/prompts/$name"
 done
 for unit in logsentry.service logsentry.timer logsentry-notify.service logsentry-notify.timer \
             logsentry-control-broker.service logsentry-control-broker.socket \

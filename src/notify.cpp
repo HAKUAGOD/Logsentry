@@ -205,6 +205,7 @@ std::vector<std::string> sections_for_report(const json &report) {
     sections.push_back("[LogSentry][" + upper_ascii(risk) + "] " +
                        (local ? "本地检测完成" : degraded ? "LLM 检测降级/失败" : "LLM 检测完成"));
     sections.push_back("实例：" + report_instance(report));
+    sections.push_back("入侵状态：" + intrusion_label(report));
     sections.push_back("检测：" + report_time(report) + " / revision " +
                        std::to_string(report.value("revision", 0U)));
     sections.push_back(std::string("模式：") +
@@ -252,18 +253,14 @@ std::vector<std::string> sections_for_report(const json &report) {
 
 std::string report_brief(const json &report) {
     const auto risk = report.value("risk_level", std::string("none"));
-    const auto summary = report.value("summary", std::string());
     const auto displayed = risk == "none"     ? "无"
                            : risk == "low"    ? "低"
                            : risk == "medium" ? "中"
                            : risk == "high"   ? "高"
-                           : (summary.find("已确认被入侵") != std::string::npos ||
-                              summary.find("主机控制") != std::string::npos)
-                               ? "最高"
-                               : "极高";
+                           : "极高";
     return "LogSentry 日常审计完成\n机器：" + report_instance(report) +
            "\n检测时间：" + report_time(report) + "\n风险等级：" + displayed +
-           "\n\n" +
+           "\n入侵状态：" + intrusion_label(report) + "\n\n" +
            value_text(report.value("summary", std::string("报告已生成，请查看附件。")), 2400);
 }
 
@@ -651,6 +648,7 @@ json webhook_payload(const json &report) {
             {"generated_at", report_time(report)},
             {"mode", value_text(report.value("mode", std::string("unknown")), 32)},
             {"risk_level", value_text(report.value("risk_level", std::string("none")), 32)},
+            {"intrusion_status", report.value("intrusion_status", "unknown")},
             {"data_complete",
              report.value("data_quality", json::object()).value("complete", false)},
             {"summary", value_text(report.value("summary", std::string()), 2000)},

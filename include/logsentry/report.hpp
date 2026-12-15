@@ -2,6 +2,7 @@
 #include "logsentry/domain.hpp"
 #include <filesystem>
 namespace logsentry {
+std::string intrusion_label(const json &);
 void write_report_pair(const std::filesystem::path &, const std::string &, const json &);
 void write_report_pair(const std::filesystem::path &, const std::string &, const json &,
                        unsigned revision);

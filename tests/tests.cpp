@@ -10,6 +10,7 @@
 #include "logsentry/preprocess.hpp"
 #include "logsentry/profile.hpp"
 #include "logsentry/prompt_registry.hpp"
+#include "logsentry/report.hpp"
 #include "logsentry/state.hpp"
 #include "logsentry/stream.hpp"
 #include "logsentry/validate.hpp"
@@ -894,6 +895,88 @@ int main() {
             model_floor, {}, tids, std::vector<logsentry::Finding>{});
         CHECK(model_checked["risk_level"] == "high" &&
               model_checked["needs_attention"] == true);
+        {
+            auto overstatement = model_floor;
+            overstatement["risk_level"] = "high";
+            overstatement["findings"][0]["severity"] = "low";
+            auto corrected = logsentry::validate_report(overstatement, {}, tids);
+            CHECK(corrected["risk_level"] == "low" && corrected["needs_attention"] == false);
+            CHECK(!corrected["unresolved"].empty());
+            CHECK(corrected["intrusion_status"] == "not_detected");
+            overstatement["findings"].clear();
+            CHECK(logsentry::validate_report(overstatement, {}, tids)["risk_level"] == "none");
+        }
+        {
+            using namespace logsentry;
+            const auto id = *tids.begin();
+            const json rows = json::array({{{"template_id", id}, {"count", 1},
+                                            {"samples", {"GET /icon HTTP/1.1\" 404 146"}}}});
+            auto cited = model_floor;
+            auto &finding = cited["findings"][0];
+            const auto validate = [&](const json &r) {
+                return validate_report(r, {}, tids, DataQuality{}, {}, &rows);
+            };
+            const auto rejects = [&](const json &r) {
+                try {
+                    validate(r);
+                } catch (const ValidationError &) {
+                    return true;
+                }
+                return false;
+            };
+            CHECK(rejects(cited));
+            finding["evidence_excerpt"] = "GET /missing";
+            CHECK(rejects(cited));
+            finding["evidence_excerpt"] = "GET /icon";
+            finding["reasoning"] = "响应码为304。";
+            CHECK(rejects(cited));
+            finding["reasoning"] = "响应码为404。";
+            finding["confidence"] = "中";
+            CHECK(rejects(cited));
+            finding["confidence"] = "high";
+            cited["normal_observations"] = json::array({{{"title", "不应是对象"}}});
+            CHECK(rejects(cited));
+            cited["normal_observations"].clear();
+            const auto supported = validate(cited);
+            CHECK(supported.at("risk_level") == "high" && supported.at("intrusion_status") == "not_detected");
+            CHECK(supported.at("risk_basis").at("source") == "model");
+            auto none = cited;
+            none["findings"].clear();
+            const auto clean = validate(none);
+            json sample = {{"aggregates", rows},
+                           {"snippets", json::array({{{"template_id", id}, {"record", 1}}})}};
+            const auto review = review_candidates(supported, sample);
+            CHECK(review.size() == 1);
+            auto full = supported;
+            merge_report(full, clean, review);
+            CHECK(full["risk_level"] == "none" && !full["needs_attention"].get<bool>());
+            sample["aggregates"][0]["count"] = 2;
+            auto partial = supported;
+            merge_report(partial, clean, review_candidates(partial, sample));
+            CHECK(partial["risk_level"] == "high");
+            auto with_rule = validate_report(cited, {}, tids, DataQuality{}, local, &rows);
+            merge_report(with_rule, clean, review);
+            CHECK(with_rule["risk_level"] == "high" && with_rule["risk_basis"]["source"] == "local");
+            auto confirmed = cited;
+            confirmed["summary"] = "已确认被入侵。";
+            auto danger = cited;
+            danger["findings"][0]["severity"] = "critical";
+            for (bool reverse : {false, true}) {
+                auto merged = validate(reverse ? confirmed : danger);
+                merge_report(merged, validate(reverse ? danger : confirmed));
+                CHECK(merged["risk_level"] == "critical" && merged["intrusion_status"] == "confirmed");
+                CHECK(merged["summary"] == confirmed["summary"] && intrusion_label(merged) == "已确认被入侵");
+            }
+            auto first = none;
+            first["summary"] = "未发现入侵。当前分块只包含普通请求。";
+            auto local_floor = validate_report(first, {}, tids, DataQuality{}, local, &rows);
+            merge_report(local_floor, supported);
+            CHECK(local_floor.at("summary") == supported.at("summary"));
+            CHECK(local_floor.at("risk_level") == "high");
+            none["summary"] = "已确认被入侵。";
+            CHECK(validate(none)["intrusion_status"] == "unknown");
+            CHECK(degraded_report(local, {}, "test")["intrusion_status"] == "unknown");
+        }
         logsentry::DataQuality populated_quality;
         populated_quality.add({"journal", "ok", "", 42, false, std::nullopt});
         auto contradictory = report;

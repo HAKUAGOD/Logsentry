@@ -17,14 +17,6 @@ std::string risk_cn(const std::string &s) {
            : s == "low"    ? "低"
                            : "无";
 }
-std::string report_risk_cn(const json &r) {
-    auto risk = r.value("risk_level", std::string("none"));
-    auto summary = r.value("summary", std::string());
-    if (risk == "critical" && (summary.find("已确认被入侵") != std::string::npos ||
-                               summary.find("主机控制") != std::string::npos))
-        return "最高";
-    return risk_cn(risk);
-}
 void write_json_list(std::ostream &o, const json &values) {
     if (!values.is_array() || values.empty()) {
         o << "无\n";
@@ -50,14 +42,32 @@ std::string markdown_report(const json &r) {
       << "\n- 分析策略：" << r.value("analysis_mode", "fast") << "\n- 任务：" << r.value("job", "default")
       << "\n- 模型：" << r.value("llm", json::object()).value("model", "unknown")
       << "\n- 检测时间：" << r.value("generated_at", "unknown")
-      << "\n- 风险：" << report_risk_cn(r) << "\n- 模式：" << r.value("mode", "degraded")
-      << "\n\n## 结论\n\n" << r.value("summary", "") << "\n\n## 重点发现\n";
-    for (auto &f : r.value("findings", json::array()))
+      << "\n- 风险等级：" << risk_cn(r.value("risk_level", "none"))
+      << "\n- 入侵状态：" << intrusion_label(r) << "\n- 模式：" << r.value("mode", "degraded");
+    if (r.contains("risk_basis") && r.at("risk_basis").is_object()) {
+        const auto &basis = r.at("risk_basis");
+        o << "\n- 评级依据：" << (basis.at("source") == "local" ? "本地规则" : "模型发现")
+          << " · " << basis.at("title").get<std::string>() << " " << basis.at("evidence").dump();
+    }
+    if (r.contains("coverage") && r.value("mode", "") == "ai") {
+        const auto &coverage = r.at("coverage");
+        if (r.value("analysis_mode", "") == "deep")
+            o << "\n- 分块检测：" << coverage.at("deep_records") << " 条，完成 "
+              << coverage.at("completed_chunks") << "/" << r.at("chunks") << " 块";
+        else
+            o << "\n- 摘要覆盖：" << coverage.at("aggregate_records") << " 条，未纳入摘要 "
+              << coverage.at("omitted_records") << " 条，另送复核样本 " << coverage.at("samples") << " 条";
+    }
+    o << "\n\n## 结论\n\n" << r.value("summary", "") << "\n\n## 重点发现\n";
+    for (auto &f : r.value("findings", json::array())) {
         o << "\n### " << f.value("title", "") << "\n\n- 严重度："
           << risk_cn(f.value("severity", "none")) << "\n- 置信度："
           << f.value("confidence", "") << "\n- 原因：" << f.value("reasoning", "")
-          << "\n- 证据：" << f.value("evidence", json::array()).dump()
-          << "\n- 建议：" << f.value("recommendation", json::array()).dump() << "\n";
+          << "\n- 证据：" << f.value("evidence", json::array()).dump();
+        if (f.contains("evidence_excerpt"))
+            o << "\n- 引文：" << f.at("evidence_excerpt").dump();
+        o << "\n- 建议：" << f.value("recommendation", json::array()).dump() << "\n";
+    }
     o << "\n## 未解决\n\n";
     write_json_list(o, r.value("unresolved", json::array()));
     o << "\n## 正常观察\n\n";
@@ -77,6 +87,15 @@ json report_quality(const DataQuality &quality) {
 }
 } // namespace
 
+std::string intrusion_label(const json &report) {
+    const auto status = report.value("intrusion_status", "unknown");
+    if (status == "not_detected") return "未发现入侵";
+    if (status == "possible") return "可能已被入侵";
+    if (status == "likely") return "很可能已被入侵";
+    if (status == "confirmed") return "已确认被入侵";
+    return "尚无法判断";
+}
+
 json degraded_report(const std::vector<Finding> &f, const DataQuality &q,
                      const std::string &reason) {
     std::string risk = "none";
@@ -86,9 +105,7 @@ json degraded_report(const std::vector<Finding> &f, const DataQuality &q,
             risk = x.severity;
         fs.push_back(x);
     }
-    const auto conclusion = risk == "none" ? "未发现入侵。" : "可能已被入侵。";
-    std::string summary = std::string(conclusion) +
-                          "LLM 检测不可用，本次仅完成本地规则检测。请恢复模型后重新检测。";
+    std::string summary = "尚无法判断是否入侵。LLM 检测不可用，本次仅完成本地规则检测。请恢复模型后重新检测。";
     json unresolved = json::array();
     unresolved.push_back(reason.empty() ? "LLM 不可用，本次只能完成本地规则检测。"
                                         : "LLM 不可用：" + reason);
@@ -96,6 +113,7 @@ json degraded_report(const std::vector<Finding> &f, const DataQuality &q,
             {"mode", "degraded"},
             {"status", "degraded_retryable"},
             {"risk_level", risk},
+            {"intrusion_status", "unknown"},
             {"needs_attention", rank(risk) >= 2},
             {"summary", summary},
             {"findings", fs},
