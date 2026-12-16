@@ -17,6 +17,8 @@ paths="/usr/bin/logsentry /usr/bin/logsentryctl /usr/bin/logsentry-control \
 /usr/bin/logsentry-control-broker /usr/libexec/logsentry-tg-controller \
 /usr/libexec/logsentry-update \
 /etc/systemd/system/logsentry-update@.service \
+/etc/systemd/system/logsentry-update-gate.service \
+/etc/systemd/system/sysinit.target.wants/logsentry-update-gate.service \
 /etc/systemd/system/logsentry-update-recover.service \
 /etc/systemd/system/logsentry-prefetch.service \
 /etc/systemd/system/logsentry-prefetch.timer \
@@ -52,7 +54,7 @@ for timer in /etc/systemd/system/logsentry-job-*.timer; do
   systemctl stop "$unit.service" || true
   rm -f -- "$timer" "/etc/systemd/system/$unit.service"
 done
-systemctl disable --now logsentry-prefetch.timer logsentry-prefetch.service logsentry-update-recover.service 2>/dev/null || true
+systemctl disable --now logsentry-update-gate.service logsentry-prefetch.timer logsentry-prefetch.service logsentry-update-recover.service 2>/dev/null || true
 systemctl disable --now logsentry.service logsentry.timer logsentry-notify.service logsentry-notify.timer \
   logsentry-control-broker.service logsentry-control-broker.socket logsentry-control-agent.service \
   logsentry-approvald.service logsentry-gatewayd.service \
@@ -64,6 +66,8 @@ for path in $paths; do
     /usr/bin/logsentry-control-broker|/usr/libexec/logsentry-tg-controller|\
     /usr/libexec/logsentry-update|\
     /etc/systemd/system/logsentry-update@.service|\
+    /etc/systemd/system/logsentry-update-gate.service|\
+    /etc/systemd/system/sysinit.target.wants/logsentry-update-gate.service|\
     /etc/systemd/system/logsentry-update-recover.service|\
     /etc/systemd/system/logsentry-prefetch.service|\
     /etc/systemd/system/logsentry-prefetch.timer|\

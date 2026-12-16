@@ -2,24 +2,23 @@
 
 ## 签名更新的首次接入
 
-先在发布仓库准备签名目录、四个平台的运行包和可核对的引导发行物。现有机器须已具备 2.x 控制服务、十个固定入口和统一的 `/etc/logsentry/config.yaml`。更早的安装先完成下文的旧版迁移。新装机可先用 `scripts/quick-install.sh` 初始化。在维护窗口内冻结旧更新并等在途任务结束，核对旧程序来源、机器证书、服务和配置，备份配置和数据库。未知本地改版需先人工核验。先接入节点，最后接入网关。
+每台机器只需接入一次。生产签名服务暂缓期间，GitHub 不可变预发布只供核验与隔离验收。生产机器须等待有效的签名目录、可信根和已批准的目标。禁止用演练根或关闭校验来安装。
 
-在受信构建机上用下文的 CMake 步骤构建六个程序。用 `cmd/ls-switch/go.mod` 固定的 Go 工具链准备独立验签程序，测试后连同 `build/logsentry-control-broker`、`scripts/` 和 `systemd/` 一起通过带外配置管理分发。节点不需要 Go 或编译器来应用更新。
+1. 从对应的[不可变预发布](https://github.com/HAKUAGOD/Logsentry/releases)取得本平台的 `bootstrap-b<序号>-r<代次>-<平台>.tar.gz`。管理员从独立可信渠道核对整包和首份 TUF 根的 SHA-256，核验后分发包内的 `scripts/quick-install.sh`。引导包包含常驻切换器、独立验签程序、控制验证程序和初始化文件。常规更新包仍只有十个文件。
+2. 确认系统时钟同步、系统源可用。空机仅初始化一次。普通卸载后重新接入会保留配置、密钥和版本高水位，仍须满足来源约束。旧机须有完整的 2.x 控制服务、十个入口和统一的 `/etc/logsentry/config.yaml`。更早安装先完成下文迁移。
+3. 在维护窗口冻结旧更新，等任务结束，备份配置和数据库，核对证书、服务定义及原程序。对标为 local 的自编版，管理员先核对来源及六个程序，再通过 `sudo env LOGSENTRY_REVIEWED_BUILD=<原主程序的可信SHA256> sh ...` 确认。无法识别的安装停止接入。先普通节点后网关。
+4. 检查实际提示词目录的 `audit.system.md` 与 `audit.repair.md`。旧模板缺少 `evidence_excerpt` 时，先备份并对照新版逐项合并，保留自定义内容。接入器不会自动替换用户模板。规则须分别通过全局和每个来源的新旧版导出对照。
+
+将 `KIT` 指向引导包，两个摘要变量取自独立核验结果。首台试点可将末尾的 `stable` 换成明确的 `candidate/<40位SHA>/b<序号>-r<代次>`。
 
 ```bash
-(cd cmd/ls-switch && go test -mod=readonly ./... && CGO_ENABLED=0 go build -trimpath -mod=readonly -o ../../build/ls-switch .)
-```
-
-运维人员须独立验证整份引导包，并从第二通道取得首份 TUF 根的 SHA-256。以下命令中的 `ROOT_SHA256` 指这个可信值。首台试点可将末尾的 `stable` 换成明确的 `candidate/<40位SHA>/b<序号>-r<代次>`。
-
-```bash
-sudo sh scripts/bootstrap-update.sh build /media/trusted/root.json "$ROOT_SHA256" stable
+sudo sh scripts/quick-install.sh "$KIT" "$KIT_SHA256" /media/trusted/root.json "$ROOT_SHA256" stable
 sudo logsentryctl validate
 logsentry --build-identity
 logsentryctl update-status
 ```
 
-接入器先安装恢复单元，再备份十个入口至 `/var/lib/logsentry-update/original/`，将它们改为固定启动器。每槽在 `/opt/logsentry/slots/<包摘要>`，整机共用 `/opt/logsentry/current`。切换器、验证程序和根单独维护。已经接入的机器禁止重跑源码安装覆盖入口。预取单元只缓存稳定版压缩包。磁盘紧张时优先清理无引用的下载缓存，保留当前槽、救援槽和所有未决任务引用的槽。普通卸载保留信任和高水位记录，重装时应由运维核对这些记录。
+接入器先安装开机恢复单元，备份原入口和权限至 `/var/lib/logsentry-update/original/`，再逐项接管并记录进度。每槽位于 `/opt/logsentry/slots/<包摘要>`，整机共用 `/opt/logsentry/current`。常驻程序和根由管理员单独维护。已接入的机器禁止重跑初始化。预取只缓存稳定包，损坏时重新下载。回收保留当前、前一版、高水位和在途引用。升级缺少依赖时停止，只有新装和保留配置的重装可安装运行依赖。
 
 ## 版本约束与紧急回退
 
@@ -34,14 +33,14 @@ logsentryctl update-status
 
 工作流 `.github/workflows/release.yml` 只在公开仓库 `HAKUAGOD/Logsentry` 启动验证和发布。验证分支 `hakua/bundle-release` 只在临时账本上验证本次提交，无发布权限；推送到 `main` 或定时任务则按拓扑登记缺失 SHA，一次领取一个两小时租约。设置仓库变量 `LOGSENTRY_BASE_SHA` 为首次接入工作流的完整 main 提交号；创建账本后不可修改。手动输入 `rebuild` 可为已登记的 SHA 新开代次。非快进、同一标识对应不同内容或缺失测试会阻止发布。
 
-首次领取租约时，账本把最近三个已登记发布且属于目标祖先的提交写入 `upgrade_from`，重打包时也计入同一提交。重试沿用这份列表。晋升前须确认生产机器的来源都在列表内，落后较多时先安排经过批准的过渡版本。版本和代次相同但内容变动时，保留原记录并新开代次。
+首次领取租约时，账本把最近三个已登记发布且属于目标祖先的提交写入 `upgrade_from`，重打包时也计入同一提交。重试沿用这份列表和锁定的上一版配方与清单摘要。历史起点若没有前序发行物且之后已有成功版本，保留原失败记录并在工作流里提示，不能用后续版本充当它的前序。晋升前须确认生产机器的来源都在列表内，落后较多时先安排经过批准的过渡版本。版本和代次相同但内容变动时，保留原记录并新开代次。
 
 | 环节 | 运维准备 |
 |---|---|
 | 登记 | GitHub 托管的 Ubuntu 24.04 作业读取 `release-ledger` 独立数据分支上的 `ledger.db`。上传作业用普通快进推进账本；即使构建或验收失败也会记录租约，不上传失败制品。授权工作流写入该数据分支，不要将其合入 main。 |
-| 构建 | 在 GitHub 托管的 Ubuntu 24.04 上分别启动 Debian 13、Ubuntu 22.04、24.04 和 26.04 的 amd64 容器。镜像摘要和最低软件源快照见 `packaging/hosted.sh`。主程序、运行依赖清单和测试用的桥接槽在隔离环境中生成；独立 Go 作业执行测试、静态检查和编译。 |
-| 验收 | 每个平台分别以 minimum（固定快照）和 patched（当前补丁）准备精简运行系统。托管作业通过 QEMU 启动无外网的 systemd 虚拟机，不安装编译器；在 VM 中检查加载、配置、控制服务、升级及恢复，并汇总八份证据。桥接槽只用于演练，不是实际历史版本或正式引导发行物。 |
-| 上传 | 保护 `release-upload` 环境并启用不可变发布。仅 main 上传作业持有写权限；只有 Go 核验、四个平台构建、八台 VM 与证据汇总全部通过后，才上传四份代码包、四份软件清单、四份验证记录和总清单。先校验草稿，再公开为预发布并匿名复取；签名服务接入前止于此，不进入稳定通道。 |
+| 构建 | 固定镜像和软件源快照，分别构建 Debian 13、Ubuntu 22.04、24.04、26.04 的 amd64 程序和引导包。独立 Go 作业构建正式验签器和只用于验收的离线测试程序。 |
+| 验收 | 每个平台分别启动 minimum 和 patched 两台无外网 systemd VM。锁定被测提交和上次发布的清单、原包及安装脚本。核对引导包内容，测试新装、保留重装、接入历史版、动态码审批、实际提交、签名回执、无许可拒绝和双签回退。临时目录和应急签名密钥只在验收机生成。 |
+| 上传 | 保护 `release-upload` 环境并启用不可变发布。仅 main 上传作业持有写权限；只有 Go 核验、四个平台构建、八台 VM 与证据汇总全部通过后，才上传四份代码包、四份引导包、四份软件清单、四份验证记录和总清单。先校验草稿，再公开为预发布并匿名复取；签名服务接入前止于此，不进入稳定通道。 |
 | 签名 | 保护 `release-candidate` 环境，配置 `LOGSENTRY_SIGNER_ORIGIN` 为独立 HTTPS 签名服务的源。服务验证 GitHub OIDC 的受众、仓库、main、工作流、运行和环境，并复核不可变发布。接口 `POST /v1/candidate` 接收原始清单，返回 `path`、`sha256` 和正整数 `selection`。此权限只登记候选。 |
 
 元数据分支名为 `update-metadata`，使用 TUF 一致快照和 SHA-256 前缀目标。根与顶层 targets 各用独立的离线 Ed25519 2/3。顶层只委派下表四个同名角色，各角色密钥相互独立。根逐代轮换并满足新旧门限。先更新 `targets/` 下的目标和 `metadata/` 下版本化元数据，再发 snapshot 和 timestamp。snapshot 最长 24 小时，timestamp 每 15 分钟轮签、最长一小时。机器必须时钟同步。
@@ -55,7 +54,7 @@ logsentryctl update-status
 
 所有清单目标的 TUF `custom.selection` 必须是正整数，变更选择时递增。试点观察 24 小时并完成审计后，双人核准同一清单摘要再晋升，禁止重编。撤回时先更新撤销表再移除选择入口，并通知使用方。候选保留至少 30 天，稳定版至少 180 天且保留最近三版，有引用的资产和签名审计记录继续保留。发布、晋升和撤回都不自动下发安装命令。
 
-## Dependencies
+## 隔离构建或旧版人工迁移所需依赖
 
 On Debian 13 or Ubuntu 22.04 and later, install the development packages before configuring CMake. Ubuntu needs the universe repository.
 

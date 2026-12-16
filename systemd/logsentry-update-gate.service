@@ -1,0 +1,14 @@
+[Unit]
+Description=Close LogSentry entry points before recovering an interrupted switch
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+ConditionPathExists=/var/lib/logsentry-update/state.sqlite3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/logsentry-update/switch.py guard
+UMask=0077
+
+[Install]
+WantedBy=sysinit.target

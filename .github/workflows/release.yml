@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       bundle: ${{ steps.allocate.outputs.bundle }}
+      previous: ${{ steps.allocate.outputs.previous }}
       parent: ${{ steps.allocate.outputs.parent }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -37,10 +38,6 @@ jobs:
           REBUILD: ${{ inputs.rebuild }}
         run: |
           set -eu
-          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
-            python3 -IB packaging/release.py plan ledger.db "$GITHUB_SHA" "$GITHUB_SHA" '' >> "$GITHUB_OUTPUT"
-            exit
-          fi
           if git show-ref --verify --quiet refs/remotes/origin/release-ledger; then
             parent=$(git rev-parse origin/release-ledger)
             git show "$parent:ledger.db" > ledger.db
@@ -48,7 +45,12 @@ jobs:
           else
             test "$BASE" = "$GITHUB_SHA"
           fi
-          python3 -IB packaging/release.py plan ledger.db "$BASE" "$(git rev-parse origin/main)" "$REBUILD" >> "$GITHUB_OUTPUT"
+          head=$(git rev-parse origin/main)
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            git merge-base --is-ancestor "$head" "$GITHUB_SHA"
+            head=$GITHUB_SHA
+          fi
+          python3 -IB packaging/release.py plan ledger.db "$BASE" "$head" "$REBUILD" >> "$GITHUB_OUTPUT"
       - if: github.ref == 'refs/heads/main' && steps.allocate.outputs.bundle != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -73,10 +75,18 @@ jobs:
         run: |
           go test -mod=readonly ./...
           go vet -mod=readonly ./...
-          CGO_ENABLED=0 go build -mod=readonly -trimpath .
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -o ls-switch .
+          CGO_ENABLED=0 go test -mod=readonly -trimpath -c -o drill .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tools
+          path: |
+            cmd/ls-switch/ls-switch
+            cmd/ls-switch/drill
+          if-no-files-found: error
 
   build:
-    needs: ledger
+    needs: [ledger, verifier]
     if: needs.ledger.outputs.bundle != ''
     runs-on: ubuntu-24.04
     strategy:
@@ -91,22 +101,21 @@ jobs:
         with:
           ref: ${{ fromJSON(needs.ledger.outputs.bundle).sha }}
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: tools
+          path: tools
       - run: bash packaging/hosted.sh build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: package-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: bridge-${{ matrix.platform }}
-          path: bridge.tar.gz
-          if-no-files-found: error
 
   vm:
     needs: [ledger, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -115,18 +124,26 @@ jobs:
     env:
       PLATFORM: ${{ matrix.platform }}
       TIER: ${{ matrix.tier }}
+      PREVIOUS: ${{ needs.ledger.outputs.previous }}
       BUNDLE: ${{ needs.ledger.outputs.bundle }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ fromJSON(needs.ledger.outputs.bundle).sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: package-${{ matrix.platform }}
+          pattern: 'package-*'
           path: dist
+          merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: bridge-${{ matrix.platform }}
+          name: tools
+          path: dist
+      - run: |
+          chmod +x dist/drill dist/ls-switch
+          python3 -IB packaging/release.py prepare "$BUNDLE" dist "$PREVIOUS" "$PLATFORM"
       - run: bash packaging/hosted.sh vm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -138,6 +155,7 @@ jobs:
     needs: [ledger, verifier, vm]
     runs-on: ubuntu-24.04
     env:
+      PREVIOUS: ${{ needs.ledger.outputs.previous }}
       BUNDLE: ${{ needs.ledger.outputs.bundle }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

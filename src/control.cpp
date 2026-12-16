@@ -391,8 +391,11 @@ void validate_bundle(const Command &cmd) {
     if (cmd.approval_level != "totp" || !hex(cmd.parent_id, 32) || !hex(cmd.command_id, 32) ||
         a.size() != 9 || !hex(a.value("node_key_id", ""), 16) || !hex(a.value("fingerprint", ""), 64) ||
         !platforms.count(a.value("platform", "")) || !hex(a.value("package_sha256", ""), 64) ||
-        !positive(a.at("wave")) || a.at("wave") > 51 || a.at("window_start") != cmd.issued_at ||
-        a.at("window_end") != cmd.expires_at || !identity(src) || !identity(dst) || src.size() != 6 ||
+        !positive(a.at("wave")) || a.at("wave") > 51 ||
+        parse_time(a.at("window_start").get<std::string>()) < parse_time(cmd.issued_at) ||
+        parse_time(a.at("window_end").get<std::string>()) > parse_time(cmd.expires_at) ||
+        parse_time(a.at("window_start").get<std::string>()) + 45 >= parse_time(a.at("window_end").get<std::string>()) ||
+        !identity(src) || !identity(dst) || src.size() != 6 ||
         !hex(src.value("package_sha256", ""), 64) || dst.size() != 8 || !positive(dst.at("selection")) ||
         src.at("manifest_sha256") == dst.at("manifest_sha256"))
         throw std::runtime_error("invalid bundle approval");

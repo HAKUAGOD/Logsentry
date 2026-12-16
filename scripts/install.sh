@@ -26,6 +26,13 @@ for required in install chown chmod getent groupadd useradd usermod gpasswd syst
 }
 
 build_dir=${1:-build}
+mode=${2:-source}
+case "$mode" in
+  fresh) test ! -e /etc/logsentry/config.yaml && test ! -e /usr/bin/logsentry || exit 1 ;;
+  restore) test -f /etc/logsentry/config.yaml && test -f /var/lib/logsentry-update/state.sqlite3 || exit 1 ;;
+  source) ;;
+  *) exit 2 ;;
+esac
 require_root_environment
 if test -e /opt/logsentry/current || test -L /opt/logsentry/current || test -e /opt/logsentry/maintenance; then
   echo "bundle installation detected; use the signed updater" >&2
@@ -80,12 +87,23 @@ for control_binary in logsentry-control logsentry-gatewayd logsentry-approvald \
   }
   install -o root -g root -m 0755 "$build_path/$control_binary" "/usr/bin/$control_binary"
 done
-install -o root -g root -m 0755 "$root/scripts/logsentryctl" /usr/bin/logsentryctl
-version=$(sed -n 's/^project(logsentry VERSION \([0-9.]*\) LANGUAGES CXX)$/\1/p' "$root/CMakeLists.txt")
+admin="$root/scripts"
+ctl="$root/scripts/logsentryctl"
+if test "$mode" != source; then
+  admin="$build_path/../admin"
+  ctl="$build_path/logsentryctl"
+fi
+install -o root -g root -m 0755 "$ctl" /usr/bin/logsentryctl
+if test "$mode" = source; then
+  version=$(sed -n 's/^project(logsentry VERSION \([0-9.]*\) LANGUAGES CXX)$/\1/p' "$root/CMakeLists.txt")
+else
+  version=$3
+fi
 test -n "$version" && test "$(/usr/bin/logsentry version 2>/dev/null)" = "logsentry $version" || {
   echo 'installed binary version mismatch; rebuild from the current source tree' >&2
   exit 1
 }
+if test "$mode" != restore; then
 getent group logsentry >/dev/null || groupadd --system logsentry
 getent passwd logsentry >/dev/null || useradd --system --gid logsentry --home-dir /var/lib/logsentry --shell /usr/sbin/nologin logsentry
 usermod -a -G systemd-journal,adm logsentry
@@ -203,6 +221,13 @@ for p in "$root"/prompts/*.md; do
   fi
   install -o root -g root -m 0644 "$p" "/usr/share/logsentry/prompts/$name"
 done
+else
+  getent passwd logsentry >/dev/null
+  install -d -o root -g root -m 0755 /usr/share/logsentry /etc/systemd/system/logsentry.timer.d
+  install -d -o root -g logsentry-control -m 1770 /run/logsentry-control
+  install -d -o logsentry-gateway -g logsentry-gateway -m 0750 /run/logsentry-gateway
+  install -d -o logsentry -g logsentry -m 0750 /run/logsentry
+fi
 for unit in logsentry.service logsentry.timer logsentry-notify.service logsentry-notify.timer \
             logsentry-control-broker.service logsentry-control-broker.socket \
             logsentry-control-agent.service logsentry-approvald.service logsentry-gatewayd.service; do
@@ -228,12 +253,13 @@ install -m 0644 "$root/systemd/logsentry-approvald.service" /etc/systemd/system/
 install -m 0644 "$root/systemd/logsentry-gatewayd.service" /etc/systemd/system/logsentry-gatewayd.service
 install -m 0644 "$root/systemd/logsentry-control.tmpfiles" /etc/tmpfiles.d/logsentry-control.conf
 install -d -o root -g root -m 0755 /opt/logsentry/admin
-install -m 0755 "$root/scripts/uninstall.sh" /opt/logsentry/admin/uninstall.sh
-install -m 0755 "$root/scripts/telegram-admin.sh" /opt/logsentry/admin/telegram-admin.sh
-install -m 0755 "$root/scripts/update-node.py" /opt/logsentry/admin/update-node.py
+install -m 0755 "$admin/uninstall.sh" /opt/logsentry/admin/uninstall.sh
+install -m 0755 "$admin/telegram-admin.sh" /opt/logsentry/admin/telegram-admin.sh
+install -m 0755 "$admin/update-node.py" /opt/logsentry/admin/update-node.py
 systemctl daemon-reload
 systemd-tmpfiles --create /etc/tmpfiles.d/logsentry-control.conf
-systemctl enable logsentry.timer
-systemctl enable logsentry-notify.timer
+if test "$mode" = source; then
+  systemctl enable logsentry.timer logsentry-notify.timer
+fi
 echo "installed"
 echo "运行 logsentryctl start 开启定时审计。"

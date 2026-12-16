@@ -9,6 +9,8 @@ for path in \
   /usr/bin/logsentry-control-broker /usr/libexec/logsentry-tg-controller \
   /usr/libexec/logsentry-update \
   /etc/systemd/system/logsentry-update@.service \
+  /etc/systemd/system/logsentry-update-gate.service \
+  /etc/systemd/system/sysinit.target.wants/logsentry-update-gate.service \
   /etc/systemd/system/logsentry-update-recover.service \
   /etc/systemd/system/logsentry-prefetch.service \
   /etc/systemd/system/logsentry-prefetch.timer \

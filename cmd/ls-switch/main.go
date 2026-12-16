@@ -18,6 +18,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,6 +84,16 @@ func allowed(u *url.URL, host string) bool {
 
 type transport struct{ ctx context.Context }
 
+func retryAfter(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.ParseUint(value, 10, 31); err == nil {
+		return max(time.Second, time.Duration(seconds)*time.Second)
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		return max(time.Second, when.Sub(now))
+	}
+	return 0
+}
+
 func (t transport) get(raw string, limit int64, asset bool) ([]byte, error) {
 	client := http.Client{Transport: &http.Transport{DialContext: dial, DisableCompression: true, DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -90,7 +101,7 @@ func (t transport) get(raw string, limit int64, asset bool) ([]byte, error) {
 	if asset {
 		host = "github.com"
 	}
-	for hops := 0; hops <= 2; hops++ {
+	for hops := 0; hops <= 2; {
 		req, err := http.NewRequestWithContext(t.ctx, "GET", raw, nil)
 		if err != nil || !allowed(req.URL, host) {
 			return nil, denied
@@ -111,9 +122,21 @@ func (t transport) get(raw string, limit int64, asset bool) ([]byte, error) {
 			return data, nil
 		}
 		res.Body.Close()
+		if res.StatusCode == 429 || res.StatusCode == 503 || res.StatusCode == 403 {
+			wait := retryAfter(res.Header.Get("Retry-After"), time.Now())
+			if deadline, ok := t.ctx.Deadline(); wait > 0 && ok && time.Until(deadline) > wait {
+				select {
+				case <-time.After(wait):
+					continue
+				case <-t.ctx.Done():
+					return nil, t.ctx.Err()
+				}
+			}
+		}
 		if !asset || (res.StatusCode != 302 && res.StatusCode != 307) {
 			return nil, &metadata.ErrDownloadHTTP{StatusCode: res.StatusCode, URL: host}
 		}
+		hops++
 		host = "release-assets.githubusercontent.com"
 		raw = res.Header.Get("Location")
 	}
@@ -236,7 +259,11 @@ func policy(u *updater.Updater) error {
 	return nil
 }
 
-func openRepo(cache string, t transport) (*updater.Updater, error) {
+type downloader interface {
+	DownloadFile(string, int64, time.Duration) ([]byte, error)
+}
+
+func openRepo(cache string, t downloader) (*updater.Updater, error) {
 	root, err := os.ReadFile(trust + "root.json")
 	if err != nil || len(root) > maxMetadata {
 		return nil, denied
@@ -380,6 +407,10 @@ func run(args []string) error {
 	if len(args) != 2 || args[0] != "catalog" {
 		return denied
 	}
+	return runCatalog(args[1], t)
+}
+
+func runCatalog(selector string, t downloader) error {
 	me, err := user.Current()
 	if err != nil {
 		return err
@@ -392,7 +423,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	return catalog(u, args[1])
+	return catalog(u, selector)
 }
 
 func main() {

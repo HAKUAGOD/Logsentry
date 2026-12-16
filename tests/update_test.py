@@ -3,6 +3,7 @@ import io
 import json
 import time
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -53,7 +54,7 @@ class UpdateTest(unittest.TestCase):
     def test_reject_invalid(self):
         for field, value in (("schema", True), ("repo", "other"), ("upgrade_from", []), ("wire", [2]),
                              ("sha", "C"*40), ("version", "2.04.4"), ("recipe", 0), ("build_seq", False),
-                             ("installer_min", 3), ("state_rw", [2]), ("data_epoch", 2), ("url", "x")):
+                             ("installer_min", 4), ("state_rw", [2]), ("data_epoch", 2), ("url", "x")):
             data = copy.deepcopy(self.new)
             data["release"][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
@@ -133,6 +134,11 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(waves(), [1,1,1,1,1,2,2,3])
         nodes[1]["tags"] = nodes[2]["tags"] = ["group:cache"]
         self.assertEqual(waves(), [1,1,2,2,2,2,2,3])
+        for size in (10, 50):
+            nodes = [dict(node, server_id=str(i)) for i in range(size)]
+            self.assertEqual(waves(), [i//5+1 for i in range(size)])
+            nodes = [dict(n, tags=["group:single"]) for n in nodes]
+            self.assertEqual(waves(), list(range(1, size+1)))
         self.assertNotIn("args", switch.preview(catalog(release(1)), "stable", [node])["nodes"][0])
         args = switch.preview(self.new, "stable", [node])["nodes"][0]["args"]
         args.update(window_start="2020-01-01T00:00:00Z", window_end="2099-01-01T00:00:00Z")
@@ -150,6 +156,91 @@ class UpdateTest(unittest.TestCase):
                     switch.admit(db, cmd, self.new, node["bundle1"])
             finally:
                 db.close()
+
+    def test_reinstall_and_changed_inputs(self):
+        installed = {"current": self.old, "high": self.old}
+        self.assertEqual(switch.enrollment(self.new, "stable", installed, PLATFORM), b.installed(self.new, PLATFORM))
+        higher = dict(installed, high=b.installed(catalog(release(4, sha="c")), PLATFORM))
+        with self.assertRaises(ValueError):
+            switch.enrollment(self.new, "stable", higher, PLATFORM)
+        with self.assertRaises(ValueError):
+            switch.enrollment(dict(self.new, disabled=[self.old["manifest_sha256"]]),
+                              "stable", installed, PLATFORM)
+        self.assertEqual(switch.enrollment(catalog(release(1)), "stable", higher, PLATFORM), higher["high"])
+
+    def test_cache_and_cpu(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(switch, "CACHE", Path(tmp)):
+            pkg = {"sha256": b.digest(b"approved"), "bytes": 8}
+            path = Path(tmp)/pkg["sha256"]
+            path.write_bytes(b"corrupt!")
+            self.assertFalse(switch.cache_valid(pkg))
+            self.assertFalse(path.exists())
+            path.write_bytes(b"approved")
+            self.assertTrue(switch.cache_valid(pkg))
+        with self.assertRaises(ValueError):
+            switch.check_cpu("ubuntu-26.04-amd64", {"sse2"})
+        switch.check_cpu("ubuntu-26.04-amd64", set("sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm".split()))
+
+    def test_interval_recovery_and_scope(self):
+        self.assertTrue(switch.missed({"due": 25, "last": 10}, 10, 30))
+        self.assertFalse(switch.missed({"due": 25, "last": 10}, 26, 30))
+        self.assertFalse(switch.missed({"due": 35, "last": 10}, 10, 30))
+        def probe(*args):
+            return str(args[-1]).encode()
+        self.assertNotEqual(switch.rules_digest(probe, "exe", ["journal"]),
+                            switch.rules_digest(probe, "exe", ["journal", "access"]))
+
+
+    def test_rehearsal_does_not_require_writable_wal(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(switch, "DATA", Path(tmp)):
+            path = Path(tmp).resolve()/"broker.db"
+            paths = dict(gateway=path.parent/"none", approval=path.parent/"other", broker=path)
+            original = sqlite3.connect(path)
+            try:
+                original.execute("PRAGMA journal_mode=WAL")
+                original.execute("CREATE TABLE events(id INTEGER)")
+                original.execute("INSERT INTO events VALUES(17)")
+                original.commit()
+                def probe(*args):
+                    mount = next(str(arg) for arg in args if str(arg).startswith("BindReadOnlyPaths="))
+                    target = Path(mount.split("=", 1)[1].rsplit(":", 1)[0])
+                    copy = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)
+                    try:
+                        self.assertEqual(copy.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+                        self.assertEqual(copy.execute("SELECT id FROM events").fetchone(), (17,))
+                    finally:
+                        copy.close()
+                with patch.object(switch, "run", side_effect=probe) as run:
+                    switch.check_databases(paths, Path("verifier"))
+                    run.assert_called_once()
+                self.assertEqual(original.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+            finally:
+                original.close()
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux no-follow opens and directory fsync")
+    def test_each_interrupted_migration_restores_all_originals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {}
+            for i, name in enumerate(b.FILES):
+                data = name.encode()
+                backup = root/"original"/name
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                backup.write_bytes(data)
+                files[name] = dict(sha256=b.digest(data), bytes=len(data), mode=0o755)
+            with patch.object(switch, "DATA", root), patch.object(switch, "fixed", side_effect=lambda name: root/Path(name).name):
+                db = switch.database()
+                try:
+                    for i in range(len(files)+1):
+                        for n, name in enumerate(files):
+                            switch.fixed(name).write_bytes(b"entry" if n < i else name.encode())
+                        tx = {"original": files, "migrated": list(files)[:i]}
+                        switch.migrate_entries(tx, restore=True, db=db)
+                        self.assertEqual(switch.get(db, "pending")["restored"], list(files))
+                        for name in files:
+                            self.assertEqual(switch.fixed(name).read_bytes(), name.encode())
+                finally:
+                    db.close()
 
     def test_recovery_uses_only_durable_commit(self):
         for stage in ("draining", "prepared", "committed", "revoked"):

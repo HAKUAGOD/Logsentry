@@ -1396,6 +1396,10 @@ json local_status() {
             fs::is_symlink("/opt/logsentry/current") &&
             fs::read_symlink("/opt/logsentry/current") == fs::path("/opt/logsentry/slots") / slot.value("package_sha256", "")) {
             progress["bundle1"]["pilot"] = fs::exists("/etc/logsentry/update/pilot");
+            std::ifstream cache("/var/lib/logsentry-fetch/ready");
+            std::string ready;
+            if (cache >> ready && ready.size() == 64)
+                progress["bundle1"]["cached"] = ready;
             status.update(progress);
         }
     }
@@ -1540,13 +1544,22 @@ class GatewayStore {
   public:
     explicit GatewayStore(const fs::path &database_path) {
         ensure_parent(database_path);
+        const bool trial = fs::exists("/opt/logsentry/maintenance");
         if (sqlite3_open_v2(database_path.c_str(), &database_,
-                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+                            trial ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
             if (database_)
                 sqlite3_close(database_);
             throw std::runtime_error("cannot open gateway SQLite database");
         }
         sqlite3_busy_timeout(database_, 5000);
+        if (trial) {
+            if (sqlite3_exec(database_, "SELECT command_id,parent_id,state FROM commands LIMIT 1;"
+                             "SELECT server_id,fingerprint FROM revoked LIMIT 1", nullptr, nullptr, nullptr) != SQLITE_OK) {
+                sqlite3_close(database_);
+                throw std::runtime_error("gateway database requires separate migration");
+            }
+            return;
+        }
         const char *schema =
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -1592,6 +1605,25 @@ class GatewayStore {
 
     GatewayStore(const GatewayStore &) = delete;
     GatewayStore &operator=(const GatewayStore &) = delete;
+
+    void end_trial(const fs::path &path) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (sqlite3_db_readonly(database_, "main") == 1) {
+            sqlite3 *live = nullptr;
+            if (sqlite3_open_v2(path.c_str(), &live, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+                sqlite3_close(live);
+                throw std::runtime_error("cannot resume gateway database");
+            }
+            sqlite3_busy_timeout(live, 5000);
+            if (sqlite3_exec(live, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;", nullptr, nullptr, nullptr)
+                != SQLITE_OK) {
+                sqlite3_close(live);
+                throw std::runtime_error("cannot enable gateway database safeguards");
+            }
+            sqlite3_close(database_);
+            database_ = live;
+        }
+    }
 
     void import_servers(const std::vector<control::GatewayServer> &servers, const Command *removal = nullptr) {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1753,11 +1785,24 @@ class GatewayStore {
         insert_command(command);
     }
 
-    void queue_batch(const std::vector<Command> &commands) {
+    void queue_batch(const std::vector<Command> &commands, const json &cohort) {
         std::lock_guard<std::mutex> guard(mutex_);
         if (sqlite3_exec(database_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
             throw std::runtime_error("cannot start batch");
         try {
+            if (!cohort.empty()) {
+                const auto &id = commands.front().parent_id;
+                sqlite3_stmt *st = nullptr;
+                prepare(st, "UPDATE commands SET state='superseded' WHERE parent_id=?1 AND state='reconfirm'");
+                bind_text(st, 1, id);
+                step_done(st);
+                sqlite3_finalize(st);
+                prepare(st, "INSERT OR REPLACE INTO pending_approval VALUES('@rollout',?1,?2)");
+                bind_text(st, 1, json{{"batch", id}, {"cohort", cohort}}.dump());
+                sqlite3_bind_int64(st, 2, INT64_MAX);
+                step_done(st);
+                sqlite3_finalize(st);
+            }
             for (const auto &command : commands)
                 insert_command(command);
             if (sqlite3_exec(database_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK)
@@ -1787,11 +1832,17 @@ class GatewayStore {
 
     void expire_updates() {
         if (sqlite3_exec(database_,
+            "UPDATE commands SET state='reconfirm' WHERE state IN ('queued','waiting') "
+            "AND json_extract(payload,'$.action')='update_bundle' AND parent_id IN "
+            "(SELECT parent_id FROM commands WHERE state IN ('queued','waiting') AND "
+            "CAST(strftime('%s',json_extract(payload,'$.args.window_end')) AS INTEGER)<=strftime('%s','now')+45);"
             "UPDATE commands SET state=CASE WHEN state='updating' THEN 'unknown' ELSE 'expired' END "
             "WHERE state IN ('queued','leased','updating') AND expires_at<=strftime('%s','now');"
             "UPDATE commands SET state='cancelled' WHERE state='queued' AND "
             "(json_extract(payload,'$.action')='update' OR (json_extract(payload,'$.action')='update_bundle' AND "
-            "parent_id IN (SELECT parent_id FROM commands WHERE state IN ('expired','failed','cancelled','unknown'))));",
+            "parent_id IN (SELECT parent_id FROM commands WHERE state IN ('expired','failed','cancelled','unknown'))));"
+            "UPDATE commands SET state='cancelled' WHERE state IN ('reconfirm','waiting') AND parent_id IN "
+            "(SELECT parent_id FROM commands WHERE state IN ('expired','failed','unknown','cancelled'));",
             nullptr, nullptr, nullptr) != SQLITE_OK)
             throw std::runtime_error("cannot expire commands");
     }
@@ -1814,8 +1865,9 @@ class GatewayStore {
                            "NOT EXISTS(SELECT 1 FROM commands w WHERE w.server_id=c.server_id AND w.state='updating') AND "
                            "json_extract(c.payload,'$.action')!='update' AND "
                            "(json_extract(c.payload,'$.action')!='update_bundle' OR (expires_at>?2+45 AND "
+                           "CAST(strftime('%s',json_extract(c.payload,'$.args.window_start')) AS INTEGER)<=?2 AND "
                            "NOT EXISTS(SELECT 1 FROM commands p WHERE p.parent_id=c.parent_id AND "
-                           "p.state!='complete' AND json_extract(p.payload,'$.args.wave')<json_extract(c.payload,'$.args.wave')) "
+                           "p.state NOT IN ('complete','superseded') AND json_extract(p.payload,'$.args.wave')<json_extract(c.payload,'$.args.wave')) "
                            "AND EXISTS(SELECT 1 FROM servers s WHERE s.server_id=c.server_id AND "
                            "s.fingerprint=json_extract(c.payload,'$.args.fingerprint') AND "
                            "json_extract(s.last_status,'$.bundle1.current.manifest_sha256')="
@@ -1913,24 +1965,51 @@ class GatewayStore {
         return changed;
     }
 
+    std::string continuation(const json &cohort) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        expire_updates();
+        sqlite3_stmt *st = nullptr;
+        prepare(st, "SELECT payload FROM pending_approval p WHERE administrator='@rollout' AND EXISTS "
+                    "(SELECT 1 FROM commands WHERE parent_id=json_extract(p.payload,'$.batch') AND state='reconfirm')");
+        const auto saved = sqlite3_step(st) == SQLITE_ROW ? column_text(st, 0) : "";
+        sqlite3_finalize(st);
+        if (saved.empty())
+            return {};
+        const auto plan = json::parse(saved);
+        if (plan.at("cohort") != cohort)
+            throw std::runtime_error("resume the original cohort");
+        return plan.at("batch").get<std::string>();
+    }
+
+    bool members_ready(const std::string &batch, std::int64_t since) {
+        sqlite3_stmt *st = nullptr;
+        prepare(st, "SELECT NOT EXISTS (SELECT 1 FROM json_each(p.payload,'$.cohort.members') m "
+                    "LEFT JOIN servers s ON s.server_id=m.key WHERE m.key!='_gateway' AND "
+                    "(s.enabled IS NOT 1 OR s.fingerprint IS NOT json_extract(m.value,'$.fingerprint') OR "
+                    "COALESCE(CAST(strftime('%s',s.last_seen) AS INTEGER),0)<?2 OR "
+                    "json_extract(s.last_status,'$.protocol_version') IS NOT 1 OR "
+                    "json_extract(s.last_status,'$.bundle1.current.manifest_sha256') IS NOT json_extract(m.value,'$.manifest'))) "
+                    "FROM pending_approval p WHERE administrator='@rollout' AND json_extract(p.payload,'$.batch')=?1");
+        bind_text(st, 1, batch);
+        sqlite3_bind_int64(st, 2, since);
+        const bool ready = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+        return ready;
+    }
+
     // The signed gateway command is inserted last. A restart must not lose the barrier.
     std::optional<Command> take_gateway_update(bool &cancel) {
         std::lock_guard<std::mutex> guard(mutex_);
         sqlite3_stmt *st = nullptr;
         expire_updates();
         prepare(st, "SELECT g.payload,g.expires_at<=?1+45 OR json_extract(g.payload,'$.action')!='update_bundle' "
-                    "OR EXISTS(SELECT 1 FROM commands n LEFT JOIN servers s ON s.server_id=n.server_id "
-                    "WHERE n.parent_id=g.parent_id AND n.server_id!='_gateway' AND n.state='complete' AND "
-                    "(s.enabled IS NOT 1 OR s.fingerprint!=json_extract(n.payload,'$.args.fingerprint') OR "
-                    "COALESCE(strftime('%s',s.last_seen),0)+60<?1 OR "
-                    "json_extract(s.last_status,'$.bundle1.current.manifest_sha256') IS NOT "
-                    "json_extract(n.payload,'$.args.target.manifest_sha256'))) "
                     "OR EXISTS(SELECT 1 FROM commands n WHERE "
-                    "n.parent_id=g.parent_id AND n.server_id!='_gateway' AND n.state!='complete' AND "
+                    "n.parent_id=g.parent_id AND n.server_id!='_gateway' AND n.state NOT IN ('complete','superseded') AND "
                     "(n.state NOT IN ('queued','leased','updating') OR n.expires_at<=?1)),"
                     "EXISTS(SELECT 1 FROM commands n WHERE n.parent_id=g.parent_id AND "
-                    "n.server_id!='_gateway' AND n.state!='complete') FROM commands g "
-                    "WHERE g.server_id='_gateway' AND g.state='waiting' ORDER BY g.rowid LIMIT 1");
+                    "n.server_id!='_gateway' AND n.state NOT IN ('complete','superseded')) FROM commands g "
+                    "WHERE g.server_id='_gateway' AND g.state='waiting' AND "
+                    "CAST(strftime('%s',json_extract(g.payload,'$.args.window_start')) AS INTEGER)<=?1 ORDER BY g.rowid LIMIT 1");
         sqlite3_bind_int64(st, 1, unix_now());
         std::string payload;
         if (sqlite3_step(st) == SQLITE_ROW) {
@@ -1942,6 +2021,8 @@ class GatewayStore {
         if (payload.empty())
             return std::nullopt;
         auto cmd = json::parse(payload).get<Command>();
+        if (!cancel && !members_ready(cmd.parent_id, unix_now() - 60))
+            cancel = true;
         prepare(st, "UPDATE commands SET state=?1,expires_at=?2 WHERE command_id=?3");
         bind_text(st, 1, cancel ? "cancelled" : "updating");
         sqlite3_bind_int64(st, 2, unix_time(cmd.expires_at) + 120);
@@ -1953,9 +2034,11 @@ class GatewayStore {
 
     bool update_busy() {
         std::lock_guard<std::mutex> guard(mutex_);
+        expire_updates();
         sqlite3_stmt *st = nullptr;
-        prepare(st, "SELECT 1 FROM commands WHERE state IN ('queued','leased','waiting','updating') "
-                    "AND expires_at>?1 AND json_extract(payload,'$.action')='update_bundle' LIMIT 1");
+        prepare(st, "SELECT 1 FROM commands WHERE (state='unknown' OR "
+                    "(state IN ('queued','leased','waiting','updating') AND expires_at>?1)) "
+                    "AND json_extract(payload,'$.action')='update_bundle' LIMIT 1");
         sqlite3_bind_int64(st, 1, unix_now());
         bool busy = sqlite3_step(st) == SQLITE_ROW;
         sqlite3_finalize(st);
@@ -1968,12 +2051,13 @@ class GatewayStore {
             return {};
         std::lock_guard<std::mutex> guard(mutex_);
         sqlite3_stmt *statement = nullptr;
-        prepare(statement, "SELECT payload FROM commands WHERE server_id=?1 AND command_id=?2 "
-                           "AND state='updating' AND expires_at>strftime('%s','now')");
+        prepare(statement, "SELECT payload,state FROM commands WHERE server_id=?1 AND command_id=?2 "
+                           "AND state IN ('updating','unknown')");
         const auto id = status.value("update_task", "");
         bind_text(statement, 1, server);
         bind_text(statement, 2, id);
         const auto payload = sqlite3_step(statement) == SQLITE_ROW ? column_text(statement, 0) : "";
+        const bool late = !payload.empty() && column_text(statement, 1) == "unknown";
         sqlite3_finalize(statement);
         if (payload.empty())
             return {};
@@ -1990,6 +2074,17 @@ class GatewayStore {
             for (auto key : {"sha", "version", "manifest_sha256", "build_seq", "recipe"})
                 if (target.at(key) != installed.at(key))
                     return {};
+            if (server == "_gateway" && !members_ready(cmd.parent_id,
+                    std::max(unix_now() - 60, status.value("phase_at", unix_now())))) {
+                if (late || unix_now() <= status.value("phase_at", unix_now()) + 120)
+                    return {};
+                prepare(statement, "UPDATE commands SET state='unknown',result=?1 WHERE command_id=?2");
+                bind_text(statement, 1, status.dump());
+                bind_text(statement, 2, id);
+                step_done(statement);
+                sqlite3_finalize(statement);
+                return "offline/" + cmd.requested_by;
+            }
             if (server != "_gateway") {
                 const auto receipt = status.at("receipt").get<CommandResult>();
                 if (receipt.command_id != id || receipt.server_id != server ||
@@ -1998,8 +2093,9 @@ class GatewayStore {
                     receipt.data.at("target") != target ||
                     receipt.data.at("package_sha256") != installed.at("package_sha256"))
                     return {};
-                const auto age = unix_now() - unix_time(receipt.finished_at);
-                if (receipt.finished_at.size() != 20 || age > 120 || age < -60) {
+                const auto finished = unix_time(receipt.finished_at);
+                if (receipt.finished_at.size() != 20 || finished < unix_time(cmd.issued_at) - 60 ||
+                    finished > unix_time(cmd.expires_at) + 120 || finished > unix_now() + 60) {
                     prepare(statement, "UPDATE commands SET state='unknown',result=?1 WHERE command_id=?2");
                     bind_text(statement, 1, json(receipt).dump());
                     bind_text(statement, 2, id);
@@ -2143,10 +2239,13 @@ class GatewayStore {
             "SELECT strftime('%m-%d %H:%M',created_at,'unixepoch'),server_id,"
             "json_extract(payload,'$.action'),json_extract(payload,'$.requested_by'),"
             "state,command_id,expires_at,(SELECT json_extract(s.last_status,'$.update_phase') FROM servers s "
-            "WHERE s.server_id=commands.server_id AND json_extract(s.last_status,'$.update_task')=commands.command_id) "
+            "WHERE s.server_id=commands.server_id AND json_extract(s.last_status,'$.update_task')=commands.command_id),"
+            "(SELECT json_extract(s.last_status,'$.phase_at') FROM servers s WHERE s.server_id=commands.server_id "
+            "AND json_extract(s.last_status,'$.update_task')=commands.command_id),CASE WHEN json_valid(result) THEN json_extract(result,'$.update_error') END,"
+            "CASE WHEN json_valid(result) THEN json_extract(result,'$.service_stop_attempted') END "
             "FROM commands WHERE ?1='/auditlog' OR "
             "(json_extract(payload,'$.requested_by')=?2 AND ("
-            "(?1='/pending' AND state IN ('queued','leased','waiting','updating') AND expires_at>?3) OR "
+            "(?1='/pending' AND (state='reconfirm' OR (state IN ('queued','leased','waiting','updating') AND expires_at>?3))) OR "
             "(?1='/failed' AND (state IN ('failed','expired','cancelled','unknown') OR "
             "(state IN ('queued','leased','waiting','updating') AND expires_at<=?3))))) ORDER BY rowid DESC LIMIT 10");
         bind_text(statement, 1, view);
@@ -2158,7 +2257,8 @@ class GatewayStore {
             auto state = column_text(statement, 4);
             if ((state == "leased" || state == "queued" || state == "updating") && sqlite3_column_int64(statement, 6) <= now)
                 state = "expired";
-            const auto label = state == "waiting" ? "等待其他机器更新完成" : state == "queued" ? "等待机器接收" : state == "leased" ? "已接收" :
+            const auto label = state == "reconfirm" ? "窗口不足，按原范围重新发起并确认" :
+                state == "waiting" ? "等待其他机器更新完成" : state == "queued" ? "等待机器接收" : state == "leased" ? "已接收" :
                 state == "failed" ? "失败" : state == "expired" ? "已过期" : state == "cancelled" ? "已取消" :
                 state == "unknown" ? "结果待核实" : state == "updating" ? "更新中" : action == "uninstall" ? "已安排卸载" : "已完成";
             result += "\n" + column_text(statement, 0) + "  " + column_text(statement, 1) +
@@ -2167,7 +2267,14 @@ class GatewayStore {
                 const auto phase = column_text(statement, 7);
                 result += phase == "verifying" ? " · 验证发布包" : phase == "draining" ? " · 等待审计结束" :
                           " · 等待新版心跳";
+                if (const auto since = sqlite3_column_int64(statement, 8); since > 0 && since <= now)
+                    result += " · 已等待 " + std::to_string(now - since) + " 秒";
             }
+            if (state == "failed" && !column_text(statement, 9).empty())
+                result += " · " + column_text(statement, 9) +
+                    (sqlite3_column_int(statement, 10) ? " · 已尝试恢复" : " · 未重启");
+            if (state == "unknown")
+                result += " · 请检查心跳和本机 update-status";
             if (view == "/auditlog")
                 result += " · 管理员 " + column_text(statement, 3);
             if ((state == "failed" || state == "unknown") && action == "update_bundle")
@@ -2571,7 +2678,9 @@ class GatewayApp {
     void advance_gateway_update() {
         const auto status = local_status();
         const auto owner = store_.finish_update("_gateway", status);
-        if (!owner.empty())
+        if (owner.rfind("offline/", 0) == 0)
+            send_text(std::stoll(owner.substr(8)), "网关已本地提交，仍有节点未重连，请核对 /versions。");
+        else if (!owner.empty())
             send_text(std::stoll(owner), status.at("update_phase") == "done" ? "网关更新成功，已恢复服务。" :
                       "网关更新失败，请查看 /failed。");
         bool cancel = false;
@@ -2602,6 +2711,7 @@ class GatewayApp {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             return;
         }
+        store_.end_trial(config_.data_dir / "gateway.sqlite3");
         refresh_registry();
         advance_gateway_update();
         if (!menu_registered_) {
@@ -2655,8 +2765,10 @@ class GatewayApp {
     void handle_agent(SSL *ssl) {
         try {
             const bool maintenance = fs::exists("/opt/logsentry/maintenance");
-            if (!maintenance)
+            if (!maintenance) {
+                store_.end_trial(config_.data_dir / "gateway.sqlite3");
                 refresh_registry();
+            }
             const auto request = read_http_request(ssl);
             const auto body = json::parse(request.body);
             if (!body.is_object())
@@ -2698,7 +2810,9 @@ class GatewayApp {
                     const auto ok = status.value("update_phase", "") == "done";
                     const auto message = control::server_label(server) + (ok ?
                         "\n更新完成，当前版本 " + version_label(status) :
-                        "\n更新失败，请在目标机器运行\nsudo journalctl -u 'logsentry-update@*.service' -n 50 --no-pager");
+                        "\n" + status.value("update_error", "更新失败") +
+                        (status.value("service_stop_attempted", false) ? "，已尝试恢复" : "，未重启") +
+                        "\nsudo journalctl -u 'logsentry-update@*.service' -n 50 --no-pager");
                     std::lock_guard<std::mutex> guard(reply_mutex_);
                     if (replies_.size() < 512)
                         replies_.push_back({std::stoll(owner), message, json()});
@@ -3093,13 +3207,13 @@ class GatewayApp {
     }
 
     void queue_batch(const std::vector<Command> &commands, const std::string &administrator,
-                    const std::string &totp, std::int64_t chat_id) {
+                     const std::string &totp, std::int64_t chat_id, const json &cohort = json::object()) {
         if (!commands.empty() && commands.front().action == "update_bundle" && store_.update_busy())
             throw std::runtime_error("another update is active");
         const auto approved = approve_batch(commands, administrator, totp);
         if (!approved)
             throw std::runtime_error("approval service rejected batch");
-        store_.queue_batch(*approved);
+        store_.queue_batch(*approved, cohort);
         store_.audit("tg:" + administrator, "batch_queued",
                      approved->front().parent_id + ":" + std::to_string(approved->size()));
         if (approved->front().action == "update_bundle")
@@ -3208,6 +3322,7 @@ class GatewayApp {
         const auto local_cert = fs::exists("/etc/logsentry/tls/node.crt")
             ? certificate_fingerprint("/etc/logsentry/tls/node.crt") : "";
         json nodes = json::array();
+        json members = json::object();
         std::set<std::string> seen;
         for (const auto &s : servers) {
             if (single && &s != single)
@@ -3223,8 +3338,11 @@ class GatewayApp {
                     !s.last_status.contains("bundle1") ? " · 需接入" : " · 离线或协议不兼容");
                 continue;
             }
-            if (gateway)
+            if (gateway) {
+                members[s.server_id] = {{"fingerprint", s.fingerprint},
+                    {"manifest", s.last_status.at("bundle1").at("current").at("manifest_sha256")}};
                 continue;
+            }
             if (!seen.insert(s.fingerprint).second)
                 throw std::runtime_error("duplicate certificate");
             nodes.push_back({{"server_id", s.server_id}, {"fingerprint", s.fingerprint},
@@ -3246,11 +3364,16 @@ class GatewayApp {
             skipped = "超过 50 台，请拆批更新。";
             return {};
         }
-        return json::parse(run_fixed_program("/usr/bin/python3",
+        auto plan = json::parse(run_fixed_program("/usr/bin/python3",
             {"-I", "-B", "/usr/libexec/logsentry-update/switch.py", "preview", selector, nodes.dump()}, 35));
+        for (const auto &n : plan.at("nodes"))
+            members[n.at("server_id").get<std::string>()] = {{"fingerprint", n.at("fingerprint")}, {"manifest", n.at("manifest")}};
+        plan["cohort"] = {{"members", members}, {"scope", target}, {"selection", plan.at("summary")}};
+        return plan;
     }
 
-    void request_update(std::int64_t chat_id, const std::string &target, const std::string &selector = "stable") {
+    void request_update(std::int64_t chat_id, const std::string &target, const std::string &selector = "stable",
+                        const std::string &start = {}, const std::string &end = {}) {
         if (store_.update_busy()) {
             send_text(chat_id, "已有更新进行中，请用 /pending 查看。");
             return;
@@ -3268,27 +3391,48 @@ class GatewayApp {
             return;
         }
         const auto admin = std::to_string(chat_id);
-        const auto batch = control::new_id();
+        std::string batch;
+        try {
+            batch = store_.continuation(plan.at("cohort"));
+        } catch (...) {
+            return send_text(chat_id, "上一批尚有待确认节点，请按原机器范围、渠道和清单重新发起。");
+        }
+        const bool resume = !batch.empty();
+        if (!resume)
+            batch = control::new_id();
         std::vector<Command> commands;
         std::string text = plan.at("summary");
-        for (const auto &node : plan.at("nodes")) {
+        if (resume)
+            text += "\n继续上批未完成的节点，需要重新确认。";
+        std::set<std::string> windows;
+        for (auto &node : plan.at("nodes")) {
             const auto id = node.value("server_id", "");
             text += "\n" + id + " · " + node.value("label", "");
             if (!node.contains("args"))
                 continue;
+            text += node.value("cached", false) ? " · 已预取" : " · 未确认缓存";
+            node.erase("cached");
             auto cmd = control::make_command(id, "update_bundle", node.at("args"), admin, "totp",
                                              id == "_gateway" ? 4500 : 600);
             cmd.parent_id = batch;
-            cmd.args["window_start"] = cmd.issued_at;
-            cmd.args["window_end"] = cmd.expires_at;
-            control::validate_unsigned_command_shape(cmd);
+            cmd.args["window_start"] = start.empty() ? cmd.issued_at : start;
+            cmd.args["window_end"] = end.empty() ? cmd.expires_at : end;
+            try {
+                control::validate_unsigned_command_shape(cmd);
+            } catch (...) {
+                return send_text(chat_id, "窗口需用 UTC 时间，长度超过 45 秒且在命令期限内。节点 600 秒，网关 4500 秒。");
+            }
+            windows.insert(std::string(id == "_gateway" ? "网关 " : "节点 ") +
+                cmd.args.at("window_start").get<std::string>() + " 至 " + cmd.args.at("window_end").get<std::string>());
             commands.push_back(std::move(cmd));
         }
         if (commands.empty()) {
             send_text(chat_id, text + "\n全部已安装，无需切换。");
             return;
         }
-        store_.set_pending_payload(admin, {{"kind", "batch_update"}, {"commands", commands},
+        for (const auto &window : windows)
+            text += "\n" + window;
+        store_.set_pending_payload(admin, {{"kind", "batch_update"}, {"commands", commands}, {"cohort", plan.at("cohort")},
             {"target", target}, {"selector", selector}, {"plan_digest", sha256_hex(plan.dump())}});
         while (text.size() > 3400) {
             const auto cut = text.rfind('\n', 3400);
@@ -3605,14 +3749,24 @@ class GatewayApp {
                         const auto commands = pending->at("commands").get<std::vector<Command>>();
                         if (pending->value("kind", "") == "batch_update") {
                             std::string skipped;
-                            const auto plan = update_plan(pending->at("target"), pending->at("selector"), skipped);
+                            auto plan = update_plan(pending->at("target"), pending->at("selector"), skipped);
+                            if (skipped.empty()) {
+                                for (auto &item : plan.at("nodes"))
+                                    item.erase("cached");
+                                const auto resume = store_.continuation(plan.at("cohort"));
+                                if (!resume.empty() && resume != commands.front().parent_id)
+                                    skipped = "batch changed";
+                                for (const auto &cmd : commands)
+                                    if (GatewayStore::unix_time(cmd.args.at("window_end")) <= unix_now() + 45)
+                                        skipped = "short window";
+                            }
                             if (!skipped.empty() || sha256_hex(plan.dump()) != pending->at("plan_digest")) {
                                 store_.clear_pending(administrator);
                                 send_text(chat_id, "选版、机器或状态已变更，请重新发起更新。");
                                 return;
                             }
                         }
-                        queue_batch(commands, administrator, code, chat_id);
+                        queue_batch(commands, administrator, code, chat_id, pending->value("cohort", json::object()));
                         store_.clear_pending(administrator);
                     } else {
                         const auto command = pending->get<Command>();
@@ -3654,16 +3808,18 @@ class GatewayApp {
         const auto administrator = std::to_string(chat_id);
         if (text == "/versions" || text == "/update") {
             show_versions(chat_id);
-        } else if (text == "/update_gateway") {
-            request_update(chat_id, "_gateway");
-        } else if (text == "/update_all") {
-            request_update(chat_id, "");
-        } else if (verb == "/update" && text.size() > 8) {
-            std::istringstream input(text.substr(8));
-            std::string id, selector, extra;
-            if (!(input >> id) || ((input >> selector) && (input >> extra)))
-                return send_text(chat_id, "用法 /update 机器编号 [通道]");
-            request_update(chat_id, id, selector.empty() ? "stable" : selector);
+        } else if (verb == "/update_gateway" || verb == "/update_all" || verb == "/update") {
+            std::istringstream input(text.substr(verb.size()));
+            std::string id = verb == "/update_gateway" ? "_gateway" : "", selector = "stable", start, end, extra;
+            if (verb == "/update") {
+                if (!(input >> id))
+                    return send_text(chat_id, "用法 /update 机器编号 [通道 [开始UTC 结束UTC]]");
+                if (!(input >> selector))
+                    selector = "stable";
+            }
+            if ((input >> start) && (!(input >> end) || (input >> extra)))
+                return send_text(chat_id, "请同时提供开始和结束时间，例如 2026-12-16T00:00:00Z。");
+            request_update(chat_id, id, selector, start, end);
         } else if (verb == "/uninstall" || verb == "/remove") {
             const auto id = text.size() > verb.size() ? text.substr(verb.size() + 1) : "";
             control::GatewayServer target;

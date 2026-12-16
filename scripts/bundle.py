@@ -58,7 +58,7 @@ def validate(r):
                        "upgrade_from", "platforms"})
     require(type(r["schema"]) is int and r["schema"] == 1 and r["repo"] == REPO and hex_id(r["sha"], 40))
     semver(r["version"])
-    require(number(r["build_seq"]) and number(r["recipe"], 999999999) and number(r["installer_min"], 2))
+    require(number(r["build_seq"]) and number(r["recipe"], 999999999) and number(r["installer_min"], 3))
     for key in ("wire", "state_rw"):
         require(type(r[key]) is list and all(number(v) for v in r[key]) and 1 in r[key])
     require(number(r["data_epoch"], 1) and type(r["upgrade_from"]) is list)

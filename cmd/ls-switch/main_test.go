@@ -80,9 +80,15 @@ func (f fixture) DownloadFile(path string, limit int64, _ time.Duration) ([]byte
 	return data, nil
 }
 
-func TestSignedDirectory(t *testing.T) {
-	f := fixture{}
-	expiry := time.Now().Add(30 * time.Minute)
+func TestRetryAfter(t *testing.T) {
+	now := time.Unix(1234, 0).UTC()
+	if retryAfter("5", now) != 5*time.Second || retryAfter("bad", now) != 0 ||
+		retryAfter("Thu, 01 Jan 1970 00:20:40 GMT", now) != 6*time.Second {
+		t.Fatal("Retry-After")
+	}
+}
+
+func fixtureKeys(t *testing.T, expiry time.Time) ([]byte, *metadata.Metadata[metadata.TargetsType], *metadata.Metadata[metadata.SnapshotType], *metadata.Metadata[metadata.TimestampType], map[string][]signature.Signer) {
 	root, top, snap, stamp := metadata.Root(expiry), metadata.Targets(expiry), metadata.Snapshot(expiry), metadata.Timestamp(expiry)
 	top.Signed.Delegations = &metadata.Delegations{Keys: map[string]*metadata.Key{}}
 	signers := map[string][]signature.Signer{}
@@ -96,7 +102,14 @@ func TestSignedDirectory(t *testing.T) {
 			r.Threshold = threshold
 		} else {
 			d := top.Signed.Delegations
-			d.Roles = append(d.Roles, metadata.DelegatedRole{Name: role, Paths: []string{role + "/*"}, Threshold: threshold})
+			paths := []string{role + "/*"}
+			if role == "stable" {
+				paths = append(paths, "stable/history/*.json")
+			}
+			if role == "candidate" {
+				paths = []string{"candidate/*/*.json"}
+			}
+			d.Roles = append(d.Roles, metadata.DelegatedRole{Name: role, Paths: paths, Threshold: threshold})
 		}
 		for i := 0; i < count; i++ {
 			pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -121,6 +134,13 @@ func TestSignedDirectory(t *testing.T) {
 	}
 	raw, err := root.ToBytes(false)
 	must(t, err)
+	return raw, top, snap, stamp, signers
+}
+
+func TestSignedDirectory(t *testing.T) {
+	f := fixture{}
+	expiry := time.Now().Add(30 * time.Minute)
+	raw, top, snap, stamp, signers := fixtureKeys(t, expiry)
 	cfg, err := config.New(origin+"metadata", raw)
 	must(t, err)
 	cache := store(t.TempDir())

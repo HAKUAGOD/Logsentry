@@ -50,12 +50,6 @@ case "$1" in
       -DLOGSENTRY_BUILD_ID="$SHA" -DLOGSENTRY_BUILD_SEQ="$SEQ" -DLOGSENTRY_RECIPE="$RECIPE"
     cmake --build "$build" -j3
     python3 -IB packaging/release.py pack "$BUNDLE" "$build" /out/dist "$PLATFORM"
-    # Build a distinct, non-releasable bootstrap slot for the initial N-1 drill.
-    cmake -S . -B "$build" -DLOGSENTRY_BUILD_ID=local -DLOGSENTRY_BUILD_SEQ=0 -DLOGSENTRY_RECIPE=0
-    cmake --build "$build" -j3 --target logsentry logsentry-control logsentry-gatewayd \
-      logsentry-control-agent logsentry-control-broker logsentry-approvald
-    tar -C "$build" -czf /out/bridge.tar.gz logsentry logsentry-control logsentry-gatewayd \
-      logsentry-control-agent logsentry-control-broker logsentry-approvald
     ;;
   build)
     export SHA=$(jq -er .sha <<<"$BUNDLE") SEQ=$(jq -er .build_seq <<<"$BUNDLE") RECIPE=$(jq -er .recipe <<<"$BUNDLE")
@@ -66,11 +60,13 @@ case "$1" in
       -e PLATFORM -e BUNDLE -e SHA -e SEQ -e RECIPE -e TIER=minimum \
       "$image" bash /src/packaging/hosted.sh compile
     docker cp builder:/out/dist .
-    docker cp builder:/out/bridge.tar.gz .
+    docker cp builder:/out/build/logsentry-control-broker .
+    python3 -IB packaging/kit.py "dist/bootstrap-b$SEQ-r$RECIPE-$PLATFORM.tar.gz" \
+      "$PLATFORM" tools/ls-switch logsentry-control-broker
     ;;
   runtime)
     shift
-    packages systemd-sysv dbus udev passwd mount procps "$@"
+    packages systemd-sysv dbus udev passwd mount procps adjtimex "$@"
     apt-get clean
     ;;
   vm)
@@ -93,8 +89,7 @@ case "$1" in
     mkdir rootfs
     docker export runtime | sudo tar --numeric-owner -xf - -C rootfs
     sudo mkdir rootfs/work
-    sudo cp -r CMakeLists.txt config scripts systemd prompts packaging dist bridge.tar.gz rootfs/work/
-    printf '%s\n' "$BUNDLE" | sudo tee rootfs/work/job.json >/dev/null
+    sudo cp -r CMakeLists.txt config scripts systemd prompts packaging dist rootfs/work/
     # systemd.unit= selects the boot target, not the oneshot service itself.
     sudo tee rootfs/etc/systemd/system/logsentry-drill.target >/dev/null <<EOF
 [Unit]
@@ -117,16 +112,16 @@ Environment=PLATFORM=$PLATFORM TIER=$TIER
 ExecStart=/bin/bash packaging/hosted.sh guest
 StandardOutput=journal+console
 StandardError=journal+console
-TimeoutStartSec=480
+TimeoutStartSec=1000
 EOF
     truncate -s 4G system.img
     sudo mkfs.ext4 -q -F -d rootfs system.img
-    sudo timeout 540 qemu-system-x86_64 -nodefaults -display none -serial stdio -no-reboot \
+    sudo timeout 1080 qemu-system-x86_64 -nodefaults -display none -serial stdio -no-reboot \
       -machine accel=kvm:tcg -cpu Nehalem -smp 2 -m 2048 -nic none \
       -drive file=system.img,format=raw,if=virtio -kernel "$kernel" -initrd "$initrd" \
       -append 'root=/dev/vda rw console=ttyS0 panic=-1 systemd.unit=logsentry-drill.target'
     sudo debugfs -R 'cat /passed.json' system.img >"$PLATFORM.$TIER.json"
-    jq -e '.passed | length == 5' "$PLATFORM.$TIER.json"
+    jq -e '.passed | length == 11' "$PLATFORM.$TIER.json"
     ;;
   guest)
     test "$(cat /proc/1/comm)" = systemd && grep -qw systemd.unit=logsentry-drill.target /proc/cmdline
@@ -134,19 +129,13 @@ EOF
     # systemd-run --wait needs the system bus even under our minimal target.
     test -S /run/dbus/system_bus_socket
     systemctl is-active dbus.service
-    mkdir bridge
-    tar -xf bridge.tar.gz -C bridge
-    sh scripts/install.sh bridge
-    systemctl start logsentry-control-broker.service
-    useradd --system -U -M -d /var/lib/logsentry-fetch -s /usr/sbin/nologin logsentry-fetch
-    install -d -m 0700 /var/lib/logsentry-update
-    install -d -m 0700 -o logsentry-fetch -g logsentry-fetch /var/lib/logsentry-fetch
-    install -d /opt/logsentry/slots /usr/libexec/logsentry-update
-    install -m 0644 /dev/null /opt/logsentry/exec.lock
-    install -m 0755 scripts/switch.py /usr/libexec/logsentry-update/
-    install -m 0644 scripts/{bundle,entry}.py /usr/libexec/logsentry-update/
+    # Offline VM. Synchronize its kernel to the runner's virtual RTC.
+    rtc=$(cat /sys/class/rtc/rtc0/since_epoch)
+    date -u --set="@$rtc"
+    adjtimex --status 0
+    test "$(timedatectl show -p NTPSynchronized --value)" = yes
     echo "$PLATFORM:$TIER" >/run/logsentry-release-test
-    python3 -IB packaging/vm-test.py "$(cat job.json)" dist "$PLATFORM" "$TIER" > /result.json
+    python3 -IB packaging/vm-test.py dist "$PLATFORM" "$TIER" > /result.json
     logsentryctl validate
     mv /result.json /passed.json
     sync

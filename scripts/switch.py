@@ -40,12 +40,205 @@ def run(*args, timeout=30, **kwargs):
     return subprocess.run(args, check=True, timeout=timeout, stdout=subprocess.PIPE, **kwargs).stdout
 
 
+def check_cpu(os_id, flags):
+    required = {"sse2"}
+    if os_id == "ubuntu-26.04-amd64":
+        required.update("pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm".split())
+    require(required <= flags, "CPU lacks " + " ".join(sorted(required - flags)))
+
+
+def enrollment(doc, selector, prior, os_id):
+    cur = b.installed(doc, os_id)
+    require(selector in ("stable", b.candidate(doc["release"])) and not b.revoked(doc["disabled"], cur))
+    if not prior:
+        return cur
+    old = prior["current"]
+    require(old["platform"] == os_id and not b.revoked(doc["disabled"], old), "prior release not usable")
+    action = b.authorize(doc, selector, old, prior["high"], "", "", int(time.time()), ())
+    return b.high_water(action, prior["high"], cur)
+
+
+def cache_valid(pkg):
+    path = CACHE / pkg["sha256"]
+    try:
+        if path.is_file() and not path.is_symlink() and path.stat().st_size == pkg["bytes"] and \
+                b.digest(path.read_bytes()) == pkg["sha256"]:
+            return True
+        path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def collect(db):
+    # Keep the committed pair, in-flight transaction, and most recent prefetch.
+    keep = set()
+    for state in (get(db, "installed"), get(db, "previous"), (get(db, "pending") or {}).get("new")):
+        if state:
+            keep.update(state[k]["package_sha256"] for k in ("current", "high"))
+    for path in SLOTS.iterdir():
+        if b.hex_id(path.name) and path.name not in keep and path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+    downloads = [p for p in CACHE.iterdir() if b.hex_id(p.name) and p.name not in keep and not p.is_symlink()]
+    for path in sorted(downloads, key=lambda p: p.stat().st_mtime_ns, reverse=True)[1:]:
+        if path.is_file():
+            path.unlink(missing_ok=True)
+
+
+def runtime_deps(pkg):
+    try:
+        dependencies(pkg)
+    except (ValueError, subprocess.CalledProcessError):
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        run("apt-get", "-o", "Acquire::Retries=3", "-o", "Acquire::Languages=none",
+            "-o", "Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false", "update", timeout=600, env=env)
+        run("apt-get", "install", "-y", "--no-install-recommends", "--no-remove",
+            *(dep.split()[0] for dep in pkg["depends"]), timeout=600, env=env)
+
+
+def inputs():
+    return b.decode(run(BASE / "verify", "--update-inputs", CONFIG))
+
+
+def rules_digest(probe, exe, scopes):
+    hashes = {scope: b.digest(probe(exe, "rules", CONFIG, "export", *([scope] if scope else [])))
+              for scope in [""] + scopes}
+    return b.digest(json.dumps(hashes, sort_keys=True).encode())
+
+
+def prompt_digest(paths, modern):
+    root = Path(paths["prompts"])
+    content = [(root / name).read_bytes() for name in ("audit.system.md", "audit.repair.md")]
+    if modern:
+        require(all(b"evidence_excerpt" in data for data in content),
+                "prompt schema incompatible: review audit.system.md and audit.repair.md before updating")
+    return [b.digest(data) for data in content]
+
+
+def inspect_old(paths, release):
+    # Old launchers do not participate in exec.lock yet.
+    identities = {}
+    for item in b.ELF:
+        identities[item] = b.decode(run(fixed(item), "--build-identity"))
+    actual = identities[b.ELF[0]]
+    require(all(v == actual for v in identities.values()), "mixed old installation")
+    if actual["sha"] == "local" or not actual["build_seq"]:
+        require(os.environ.get("LOGSENTRY_REVIEWED_BUILD") == b.digest(fixed(b.ELF[0]).read_bytes()),
+                "review old build and supply LOGSENTRY_REVIEWED_BUILD")
+    else:
+        known = {k: release[k] for k in b.IDENTITY}
+        if actual != known:
+            require((actual["build_seq"], actual["recipe"]) < (known["build_seq"], known["recipe"])
+                    and (actual["build_seq"] == known["build_seq"]) == (actual["sha"] == known["sha"])
+                    and b.semver(actual["version"]) <= b.semver(known["version"])
+                    and {"build_seq": actual["build_seq"], "sha": actual["sha"]} in release["upgrade_from"],
+                    "unsupported legacy upgrade path")
+    files = [Path("/etc/logsentry/tls") / name for name in ("node.crt", "gateway.crt")]
+    files.extend(Path("/etc/systemd/system") / name for name in SERVICES)
+    return {"identity": actual, "files": {str(p): b.digest(p.read_bytes()) for p in files if p.is_file()},
+            "database_paths": {role: paths[role] for role in ("gateway", "broker", "approval")}}
+
+
+def check_databases(paths, verifier=None, freeze=False):
+    for role in ("gateway", "broker", "approval"):
+        path = Path(paths[role])
+        if not path.exists():
+            continue
+        require(path.is_file() and not path.is_symlink())
+        with tempfile.TemporaryDirectory(dir=DATA) as tmp:
+            snapshot = Path(tmp) / "state.sqlite3"
+            source = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
+            copy = sqlite3.connect(snapshot)
+            deadline = time.monotonic() + 30
+            def limit(*_):
+                require(time.monotonic() < deadline, "database backup timeout")
+            try:
+                source.backup(copy, pages=256, progress=limit)
+                # A WAL-mode backup still needs a writable shm sidecar. Hand the
+                # isolated read-only verifier a self-contained snapshot instead.
+                require(copy.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
+                        "database snapshot incomplete")
+                copy.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
+                require(copy.execute("PRAGMA quick_check").fetchall() == [("ok",)], "database error")
+                if freeze and role == "gateway":
+                    require(not copy.execute("SELECT 1 FROM commands WHERE state IN "
+                        "('queued','leased','waiting','updating') AND json_extract(payload,'$.action') "
+                        "IN ('update','update_bundle') AND expires_at>strftime('%s','now')").fetchone(),
+                        "freeze old update queue first")
+            finally:
+                copy.close()
+                source.close()
+            if verifier:
+                snapshot.chmod(0o444)
+                try:
+                    run("systemd-run", "--quiet", "--pipe", "--wait", "--collect",
+                        "-p", "RuntimeMaxSec=30", "-p", "DynamicUser=yes", "-p", "PrivateNetwork=yes",
+                        "-p", "ProtectSystem=strict", "-p", "PrivateTmp=yes", "-p", "NoNewPrivileges=yes",
+                        "-p", f"BindReadOnlyPaths={snapshot}:/run/logsentry-rehearsal.sqlite3", "--",
+                        verifier, "--check-state", "/run/logsentry-rehearsal.sqlite3", role)
+                except subprocess.CalledProcessError as error:
+                    raise ValueError("database compatibility probe failed: " + role) from error
+
+
+def timer_state(name):
+    key = "".join(c if c.isalnum() else f"_{ord(c):02x}" for c in name)
+    def prop(field):
+        result = run("busctl", "get-property", "org.freedesktop.systemd1",
+                     "/org/freedesktop/systemd1/unit/" + key, "org.freedesktop.systemd1.Timer", field)
+        return int(result.split()[1]) / 1e6
+    real = prop("NextElapseUSecRealtime")
+    mono = prop("NextElapseUSecMonotonic")
+    due = [t for t in (real, time.time() + mono - time.monotonic() if mono else 0) if 0 < t < 1e12]
+    return {"due": min(due, default=0), "last": prop("LastTriggerUSec")}
+
+
+def missed(record, last, now):
+    return 0 < record["due"] <= now and last <= record["last"]
+
+
+def restore_timers(db, tx):
+    manage("start", tx.get("units", {}), timers=True)
+    for name, record in tx.get("timers", {}).items():
+        if record.get("replayed") or not missed(record, timer_state(name)["last"], time.time()):
+            continue
+        # Persistent calendar timers catch up in systemd. Only replay elapsed interval timers.
+        if run("systemctl", "show", "-p", "TimersCalendar", "--value", name).strip():
+            continue
+        service = name[:-6] + ".service"
+        run("systemctl", "start", "--no-block", service)
+        record["replayed"] = True
+        with db:
+            save(db, "pending", tx)
+
+
+def reason(error):
+    detail = str(error)
+    for key, label in (("dependency", "缺少运行库"), ("space", "磁盘空间不足"), ("audit still", "审计忙，请稍后重试"),
+                       ("prompt", "提示词需复核"), ("health", "新版未通过健康检查"), ("database", "需独立数据迁移"),
+                       ("rules", "规则需复核"), ("config", "配置需复核"), ("window", "维护窗口不足，需重新确认"),
+                       ("catalog", "签名目录不可用"), ("CPU", "CPU 指令集不满足要求")):
+        if key in detail:
+            return label
+    if "clock" in detail:
+        return "时钟未同步，请检查时间服务"
+    if "bad download" in detail or "content mismatch" in detail or "fetch" in detail:
+        return "制品未通过核验，请检查下载来源和缓存"
+    if isinstance(error, sqlite3.DatabaseError) or "--check-state" in detail:
+        return "数据库需复核，请检查兼容性"
+    return "制品或更新环境未通过核验"
+
+
 def platform():
     info = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines()
                 if line.startswith(("ID=", "VERSION_ID=")))
     os_id = "-".join([info[k].strip('"') for k in ("ID", "VERSION_ID")] +
                      [run("dpkg", "--print-architecture").decode().strip()])
     require(os_id in b.PLATFORMS and os.uname().machine == "x86_64", "unsupported platform")
+    cores = [set(row.split(":", 1)[1].split()) for row in Path("/proc/cpuinfo").read_text().splitlines()
+             if row.startswith("flags") and ":" in row]
+    require(cores, "cannot determine CPU features")
+    for flags in cores:
+        check_cpu(os_id, flags)
     return os_id
 
 
@@ -84,7 +277,8 @@ def preview(doc, selector, nodes):
         action, args = pinned(doc, selector, node)
         old = args["source"]
         label = f"{args['platform']} · {old['version']} {b.build_id(old)}"
-        item = {"server_id": node["server_id"]}
+        item = {"server_id": node["server_id"], "fingerprint": args["fingerprint"],
+                "node_key_id": args["node_key_id"], "manifest": args["target"]["manifest_sha256"]}
         if action == "current":
             label += " · 已安装"
         else:
@@ -95,6 +289,7 @@ def preview(doc, selector, nodes):
             groups.update(tags)
             count += 1
             label += f" · 第 {wave} 波 · 包 {args['package_sha256'][:16]}"
+            item["cached"] = node["bundle1"].get("cached") == args["package_sha256"]
             args["wave"] = wave
             item["args"] = args
         item["label"] = label
@@ -173,7 +368,7 @@ def stage(r, state):
     require(shutil.disk_usage(OPT).free > pkg["expanded"] * 2 + (256 << 20)
             and shutil.disk_usage(DATA).free > pkg["bytes"] + (64 << 20), "insufficient space")
     cached = CACHE / pkg["sha256"]
-    if not cached.is_file():
+    if not cache_valid(pkg):
         run("runuser", "-u", FETCH, "--", BASE / "switch.py", "fetch", b.candidate(r), platform(),
             input=json.dumps(pkg).encode(), timeout=96)
     blob = read_regular(cached, pkg["bytes"], pkg["sha256"])
@@ -230,38 +425,28 @@ def dependencies(pkg):
         actual, version, provided = providers[name]
         if minimum:
             require(provided, "unversioned provider")
-            run("dpkg", "--compare-versions", provided, "ge", minimum[:-1])
+            try:
+                run("dpkg", "--compare-versions", provided, "ge", minimum[:-1])
+            except subprocess.CalledProcessError as error:
+                raise ValueError("dependency too old: " + name) from error
         packages.append({"name": actual, "version": version})
     return packages
 
 
-def preflight(state):
-    root = slot(state)
+def preflight(state, scopes):
+    root = slot(state) if state else Path("/usr")
     def probe(*args):
         return run("systemd-run", "--quiet", "--pipe", "--wait", "--collect", "-p", "RuntimeMaxSec=30",
                    "-p", "User=logsentry-fetch", "-p", "SupplementaryGroups=logsentry-config",
                    "-p", "ProtectSystem=strict", "-p", "PrivateNetwork=yes",
                    "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "SystemCallFilter=~@network-io",
                    "-p", "InaccessiblePaths=-/run/logsentry-control", "-E", "LD_BIND_NOW=1", "--", *args)
-    identity = {k: state["current"][k] for k in b.IDENTITY}
-    for path in b.ELF:
-        require(b.decode(probe(root / path, "--build-identity")) == identity, "incorrect build")
+    if state:
+        identity = {k: state["current"][k] for k in b.IDENTITY}
+        for path in b.ELF:
+            require(b.decode(probe(root / path, "--build-identity")) == identity, "incorrect build")
     probe(root / "bin/logsentry", "validate-config", CONFIG)
-    return b.digest(probe(root / "bin/logsentry", "rules", CONFIG, "export"))
-
-
-def check_databases():
-    for name in ("logsentry", "logsentry-gateway", "logsentry-control", "logsentry-approval"):
-        for path in Path("/var/lib", name).glob("*.sqlite3"):
-            require(path.is_file() and not path.is_symlink())
-            source = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
-            copy = sqlite3.connect(":memory:")
-            try:
-                source.backup(copy)
-                require(copy.execute("PRAGMA quick_check").fetchall() == [("ok",)], "database error")
-            finally:
-                copy.close()
-                source.close()
+    return rules_digest(probe, root / "bin/logsentry", scopes)
 
 
 def units():
@@ -287,7 +472,7 @@ def manage(action, snapshot, timers=False):
         run("systemctl", action, *names)
 
 
-def drain(snapshot, lock):
+def drain(snapshot, lock, legacy=False):
     manage("stop", snapshot, timers=True)
     end = time.monotonic() + 300
     while time.monotonic() < end:
@@ -300,6 +485,13 @@ def drain(snapshot, lock):
                       "--state=active,activating,deactivating,reloading", "logsentry.service",
                       "logsentry-notify.service", "logsentry-job-*.service", "logsentry-audit-*.service",
                       "logsentry-plan-*.service")
+        if legacy:
+            for proc in Path("/proc").glob("[0-9]*/exe"):
+                try:
+                    if os.readlink(proc) in ("/usr/bin/logsentry", "/usr/bin/logsentry-control"):
+                        pending = b"legacy CLI"
+                except OSError:
+                    pass
         if not pending.strip():
             require(units() == {k: v for k, v in snapshot.items() if not k.endswith(".timer")},
                     "services changed during drain")
@@ -334,7 +526,7 @@ def restart(snapshot, base):
             if healthy(snapshot, base):
                 consecutive += 1
                 if consecutive == 3:
-                    check_databases()
+                    check_databases(inputs())
                     return
             else:
                 consecutive = 0
@@ -350,6 +542,7 @@ def database():
         PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,hash TEXT NOT NULL,phase TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS details(id TEXT PRIMARY KEY,deadline TEXT,phase_at INTEGER,reason TEXT);
         CREATE TABLE IF NOT EXISTS permits(nonce TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS versions(seq INTEGER,recipe INTEGER,sha TEXT,manifest TEXT,
                                            PRIMARY KEY(seq,recipe));
@@ -366,13 +559,16 @@ def save(db, key, obj):
     db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, json.dumps(obj)))
 
 
-def progress(state, task, phase, receipt=None):
-    status = {"update_task": task, "update_phase": phase}
+def progress(state, task, phase, receipt=None, error=None, stopped=False):
+    status = {"update_task": task, "update_phase": phase, "phase_at": int(time.time())}
+    if error:
+        status.update(update_error=error, service_stop_attempted=stopped)
     if state:
         status["bundle1"] = {"current": state["current"], "high": state["high"], "pilot": (TRUST/"pilot").is_file()}
     if phase == "done":
         status["receipt"] = receipt
-    replace(STATUS, json.dumps(status).encode())
+    if STATUS.parent.is_dir():
+        replace(STATUS, json.dumps(status).encode())
 
 
 def checkpoint(db, tx, stage):
@@ -380,6 +576,7 @@ def checkpoint(db, tx, stage):
     with db:
         save(db, "pending", tx)
         db.execute("UPDATE tasks SET phase=? WHERE id=?", (stage, tx["id"]))
+        db.execute("UPDATE details SET phase_at=? WHERE id=?", (int(time.time()), tx["id"]))
     progress(get(db, "installed"), tx["id"], stage)
 
 
@@ -408,6 +605,9 @@ def commit(db, tx):
     state = tx["new"]
     cur = state["current"]
     with db:
+        previous = get(db, "installed")
+        if previous:
+            save(db, "previous", previous)
         save(db, "installed", state)
         db.execute("INSERT OR IGNORE INTO versions VALUES(?,?,?,?)",
                    (cur["build_seq"], cur["recipe"], cur["sha"], cur["manifest_sha256"]))
@@ -420,7 +620,7 @@ def fixed(path):
     return (Path("/usr") if path.startswith("bin/") else OPT) / path
 
 
-def migrate_entries(tx, restore=False):
+def migrate_entries(tx, restore=False, db=None):
     for name, spec in tx["original"].items():
         dest = fixed(name)
         if restore:
@@ -428,6 +628,10 @@ def migrate_entries(tx, restore=False):
             replace(dest, data, spec["mode"])
         else:
             replace(dest, (BASE / "entry.py").read_bytes(), 0o755)
+        if db is not None:
+            tx.setdefault("restored" if restore else "migrated", []).append(name)
+            with db:
+                save(db, "pending", tx)
 
 
 def finish(db, tx, success):
@@ -446,10 +650,14 @@ def finish(db, tx, success):
     GATE.unlink(missing_ok=True)
     Path("/run/logsentry-update-trial").unlink(missing_ok=True)
     sync_dir(OPT)
-    manage("start", tx.get("units", {}), timers=True)
-    progress(state, task, phase, receipt)
+    restore_timers(db, tx)
+    progress(state, task, phase, receipt, tx.get("error"), tx.get("stop_attempted", False))
     with db:
+        if "original" in tx:
+            save(db, "enrollment/" + task, {k: tx[k] for k in
+                ("mode", "inventory", "original", "migrated", "restored") if k in tx})
         db.execute("UPDATE tasks SET phase=? WHERE id=?", (phase, task))
+        db.execute("UPDATE details SET reason=?,phase_at=? WHERE id=?", (tx.get("error"), int(time.time()), task))
         db.execute("DELETE FROM state WHERE key='pending'")
 
 
@@ -464,7 +672,7 @@ def recover(db):
         replace(GATE, b"recovering")
         if not committed:
             manage("stop", tx["units"])
-        if state:
+        if state and (committed or "original" not in tx):
             check_slot(state)
             disabled = tx["disabled"]
             if not 0 <= time.time() - tx["checked"] < 900:
@@ -476,7 +684,7 @@ def recover(db):
                 switch_to(slot(state))
             restart(tx["units"], slot(state))
         else:
-            migrate_entries(tx, restore=True)
+            migrate_entries(tx, restore=True, db=db)
             CURRENT.unlink(missing_ok=True)
             restart(tx["units"], Path("/usr"))
     finish(db, tx, committed)
@@ -496,9 +704,9 @@ def original_files():
     return result
 
 
-def install(db, task, bridge=None):
+def install(db, task, bridge=None, mode=None, src=None):
     state = get(db, "installed")
-    require(bool(state) != bool(bridge), "wrong enrollment state")
+    require((bool(state) if not bridge else bool(state) == (mode == "restore")), "wrong enrollment state")
     if bridge:
         require(not CURRENT.exists() and not CURRENT.is_symlink())
         selector = bridge
@@ -513,9 +721,10 @@ def install(db, task, bridge=None):
     if seen:
         require(seen[0] == command_hash, "conflicting task")
         return
-    tx = {"id": task}
+    tx = {"id": task, "mode": mode, "deadline": cmd.get("expires_at")}
     with db:
         db.execute("INSERT INTO tasks VALUES(?,?,'accepted')", (task, command_hash))
+        db.execute("INSERT INTO details VALUES(?,?,?,NULL)", (task, tx["deadline"], int(time.time())))
         save(db, "pending", dict(tx, phase="accepted"))
     try:
         progress(state, task, "verifying")
@@ -524,8 +733,9 @@ def install(db, task, bridge=None):
         pkg = r["platforms"][os_id]
         cur = b.installed(doc, os_id)
         if bridge:
-            require(selector in ("stable", b.candidate(r)) and not b.revoked(doc["disabled"], cur))
-            high = cur
+            high = enrollment(doc, selector, state, os_id)
+            if mode in ("fresh", "restore"):
+                runtime_deps(pkg)
         else:
             action = admit(db, cmd, doc, state)
             if action == "current":
@@ -537,54 +747,79 @@ def install(db, task, bridge=None):
         tx["new"] = {"current": cur, "files": pkg["files"], "high": high}
         dependencies(pkg)
         stage(r, tx["new"])
+        if mode in ("fresh", "restore"):
+            run("sh", src / "scripts/install.sh", slot(tx["new"]) / "bin", mode, cur["version"], timeout=150)
         config_hash = b.digest(CONFIG.read_bytes())
-        rules = preflight(tx["new"])
-        if state:
-            require(rules == preflight(state), "effective rules changed")
-        check_databases()
+        paths = inputs()
+        verifier = slot(tx["new"]) / "bin/logsentry-control-broker" if r["installer_min"] >= 3 else BASE / "verify"
+        prompts = prompt_digest(paths, r["installer_min"] >= 3)
+        rules = preflight(tx["new"], paths["scopes"])
+        if mode == "bridge":
+            tx["inventory"] = inspect_old(paths, r)
+        if not bridge or mode == "bridge":
+            require(rules == preflight(state, paths["scopes"]), "effective rules changed")
+        check_databases(paths, verifier, mode == "bridge")
         tx["units"] = units()
+        tx["timers"] = {u: timer_state(u) for u in tx["units"] if u.endswith(".timer")}
         checkpoint(db, tx, "draining")
         replace(GATE, b"draining")
         with (OPT / "exec.lock").open("rb") as lock:
-            drain(tx["units"], lock)
+            drain(tx["units"], lock, mode == "bridge")
             fresh = catalog(selector)
             require(fresh["manifest_sha256"] == cur["manifest_sha256"] and fresh["selection"] == doc["selection"]
                     and not b.revoked(fresh["disabled"], cur), "selection changed")
-            if state:
+            if not bridge:
                 require(cmd == b.decode(run(BASE / "verify", "--verify-bundle", task)))
                 admit(db, cmd, fresh, state)
                 check_slot(state)
             else:
+                enrollment(fresh, selector, state, os_id)
                 tx["original"] = original_files()
             tx.update(disabled=fresh["disabled"], checked=time.time())
             require(b.digest(CONFIG.read_bytes()) == config_hash, "configuration changed")
+            require(prompt_digest(paths, False) == prompts, "prompts changed")
             dependencies(pkg)
+            check_databases(paths, verifier, mode == "bridge")
             check_slot(tx["new"])
+            tx["stop_attempted"] = True
             checkpoint(db, tx, "prepared")
             manage("stop", tx["units"])
-            if state:
+            if not bridge:
                 admit(db, cmd, fresh, state)
             switch_to(slot(tx["new"]))
             if bridge:
-                migrate_entries(tx)
+                migrate_entries(tx, db=db)
             restart(tx["units"], slot(tx["new"]))
             commit(db, tx)
         finish(db, tx, True)
-    except BaseException:
+        try:
+            collect(db)
+        except OSError as error:
+            print("cache cleanup deferred:", error, file=sys.stderr)
+    except BaseException as error:
+        pending = get(db, "pending")
+        if pending and pending.get("phase") != "committed":
+            pending["error"] = reason(error)
+            with db:
+                save(db, "pending", pending)
         recover(db)
         raise
 
 
 def main(args):
-    if len(args) == 3 and args[0] == "preview":
+    if args == ["platform"]:
+        print(platform())
+    elif len(args) == 3 and args[0] == "preview":
         print(json.dumps(preview(catalog(args[1]), args[1], b.decode(args[2])), ensure_ascii=False))
     elif args == ["prefetch"]:
         doc = catalog("stable")
         os_id = platform()
         cur = b.installed(doc, os_id)
         require(not b.revoked(doc["disabled"], cur))
-        if not (CACHE / cur["package_sha256"]).exists():
-            fetch(b.candidate(doc["release"]), os_id, doc["release"]["platforms"][os_id])
+        pkg = doc["release"]["platforms"][os_id]
+        if not cache_valid(pkg):
+            fetch(b.candidate(doc["release"]), os_id, pkg)
+        replace(CACHE / "ready", cur["package_sha256"].encode())
     elif len(args) == 3 and args[0] == "fetch" and os.geteuid() != 0:
         pkg = b.decode(sys.stdin.buffer.read(262144))
         require(b.hex_id(pkg["sha256"]))
@@ -595,13 +830,16 @@ def main(args):
         with (DATA / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             db = database()
-            if args == ["recover"]:
+            if args == ["guard"]:
+                if get(db, "pending"):
+                    replace(GATE, b"recovering")
+            elif args == ["recover"]:
                 recover(db)
-            elif len(args) == 2 and get(db, "pending") is None and not GATE.exists():
-                if args[0] == "install" and b.hex_id(args[1], 32):
+            elif get(db, "pending") is None and not GATE.exists():
+                if len(args) == 2 and args[0] == "install" and b.hex_id(args[1], 32):
                     install(db, args[1])
-                elif args[0] == "enroll":
-                    install(db, os.urandom(16).hex(), args[1])
+                elif len(args) == 4 and args[0] == "enroll" and args[2] in ("fresh", "bridge", "restore"):
+                    install(db, os.urandom(16).hex(), args[1], args[2], Path(args[3]))
                 else:
                     sys.exit(2)
             else:

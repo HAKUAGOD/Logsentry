@@ -27,7 +27,9 @@ def assets(r, path):
         result[proof.name] = b.digest(proof.read_bytes())
         require(result[proof.name] == pkg["evidence_sha256"])
         result[sbom.name] = b.digest(sbom.read_bytes())
-        require(result[sbom.name] == b.decode(proof.read_bytes())["sbom"])
+        details = b.decode(proof.read_bytes())
+        require(result[sbom.name] == details["sbom"])
+        result[f"bootstrap-{b.build_id(r)}-{platform}.tar.gz"] = details["bootstrap"]
         result[pkg["asset"]] = pkg["sha256"]
     for name, sha in result.items():
         p = path.parent / name
@@ -42,7 +44,9 @@ def upload(r, path):
     view = ["release", "view", tag, *release, "--json", "isDraft,isPrerelease,assets,targetCommitish"]
     if subprocess.run(["gh", *view], stdout=subprocess.DEVNULL).returncode != 0:
         gh("release", "create", tag, *release, "--target", r["sha"], "--draft", "--prerelease",
-           "--title", tag, "--notes", "Candidate " + names["release.json"])
+           "--title", tag, "--notes", "Candidate " + names["release.json"] +
+           "\n\nPrebuilt installers require independently verified bootstrap and TUF root fingerprints. "
+           "This prerelease does not authorize installation or stable promotion.")
     info = b.decode(gh(*view))
     require(info["isPrerelease"] and info["targetCommitish"] == r["sha"])
     listed = {v["name"] for v in info["assets"]}

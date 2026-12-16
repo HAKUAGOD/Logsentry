@@ -53,9 +53,16 @@ def plan(path, base, head, rebuild):
         if rebuild:
             seq, = db.execute("SELECT seq FROM commits WHERE sha=?", (rebuild,)).fetchone()
             db.execute("INSERT INTO builds(seq,recipe) SELECT ?,MAX(recipe)+1 FROM builds WHERE seq=?", (seq, seq))
-        task = db.execute("SELECT seq,recipe,sha,sources FROM builds JOIN commits USING(seq) "
-                          "WHERE manifest IS NULL AND lease<? ORDER BY lease,seq,recipe LIMIT 1",
-                          (int(time.time()),)).fetchone()
+        # A failed historical baseline with no prior release cannot satisfy
+        # the N-1 drill. Keep its original failure visible and never substitute
+        # artifacts from a newer commit on a scheduled retry.
+        missing = db.execute("SELECT seq,recipe FROM builds b WHERE manifest IS NULL AND sources='[]' "
+                             "AND EXISTS (SELECT 1 FROM builds WHERE manifest IS NOT NULL AND seq>b.seq)").fetchall()
+        for seq, recipe in missing:
+            print(f"::warning::b{seq}-r{recipe} remains unpublished: no historical predecessor", file=sys.stderr)
+        tasks = db.execute("SELECT seq,recipe,sha,sources FROM builds JOIN commits USING(seq) "
+                           "WHERE manifest IS NULL AND lease<? ORDER BY lease,seq,recipe", (int(time.time()),))
+        task = next((row for row in tasks if row[:2] not in missing), None)
         if not task:
             return
         seq, recipe, sha, locked = task
@@ -70,6 +77,15 @@ def plan(path, base, head, rebuild):
                         break
         db.execute("UPDATE builds SET sources=?,lease=? WHERE seq=? AND recipe=?",
                    (json.dumps(sources), int(time.time())+7200, seq, recipe))
+        if sources:
+            source = sources[0]
+            db.execute("CREATE TABLE IF NOT EXISTS predecessors(seq INTEGER,recipe INTEGER,old_recipe INTEGER,"
+                       "manifest TEXT,PRIMARY KEY(seq,recipe))")
+            db.execute("INSERT OR IGNORE INTO predecessors SELECT ?,?,recipe,manifest FROM builds WHERE seq=? "
+                       "AND manifest IS NOT NULL ORDER BY recipe DESC LIMIT 1", (seq, recipe, source["build_seq"]))
+            old_recipe, old_hash = db.execute("SELECT old_recipe,manifest FROM predecessors WHERE seq=? AND recipe=?",
+                                              (seq, recipe)).fetchone()
+            print("previous=" + encode(dict(source, recipe=old_recipe, manifest=old_hash)).decode())
         print("bundle=" + encode({"sha": sha, "build_seq": seq, "recipe": recipe, "upgrade_from": sources}).decode())
 
 
@@ -148,9 +164,45 @@ def pack(job, build, dest, os_id):
     (dest/(os_id+".sbom.json")).write_bytes(encode({"packages": sbom, "files": files}))
 
 
+def prepare(job, dest, previous, os_id):
+    # Use only the pinned ancestor. The disposable TUF repository signs the
+    # provisional reports, never synthetic replacement binaries or a moving main.
+    previous = b.decode(previous)
+    dest = Path(dest)
+    require(os_id in b.PLATFORMS and b.hex_id(previous["manifest"]))
+    require({k: previous[k] for k in ("sha", "build_seq")} in job["upgrade_from"])
+    tag = "build-" + b.build_id(previous)[1:] + "-" + previous["sha"]
+    def download(name, path, sha):
+        url = f"https://github.com/{b.REPO}/releases/download/{tag}/{name}"
+        output("curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
+               "--retry", "3", "--max-time", "90", "--max-filesize", str(64 << 20), "-o", path, url)
+        require(b.digest(path.read_bytes()) == sha, "historical asset digest mismatch")
+    download("release.json", dest/"old.json", previous["manifest"])
+    old = b.decode((dest/"old.json").read_bytes())
+    b.validate(old)
+    require(all(old[k] == previous[k] for k in ("sha", "build_seq", "recipe")))
+    pkg = old["platforms"][os_id]
+    download(pkg["asset"], dest/pkg["asset"], pkg["sha256"])
+    (dest/"history").mkdir()
+    output("git", "archive", "-o", dest/"inputs.tar", previous["sha"],
+           "CMakeLists.txt", "scripts", "config", "systemd", "prompts")
+    output("tar", "xf", dest/"inputs.tar", "-C", dest/"history")
+    r = {"schema": 1, "repo": b.REPO, "installer_min": 3, "wire": [1], "data_epoch": 1,
+         "state_rw": [1], "platforms": {}, **job}
+    for p in b.PLATFORMS:
+        raw = (dest/(p+".json")).read_bytes()
+        report = b.decode(raw)
+        identity = report.pop("identity")
+        r.setdefault("version", identity["version"])
+        require(all(identity[k] == r[k] for k in b.IDENTITY) and report.pop("platform") == p)
+        r["platforms"][p] = dict(report, evidence_sha256=b.digest(raw))
+    b.validate(r)
+    (dest/"new.json").write_bytes(encode(r))
+
+
 def assemble(job, dest):
     dest = Path(dest)
-    r = {"schema": 1, "repo": b.REPO, "installer_min": 2, "wire": [1], "data_epoch": 1, "state_rw": [1],
+    r = {"schema": 1, "repo": b.REPO, "installer_min": 3, "wire": [1], "data_epoch": 1, "state_rw": [1],
          "platforms": {}, **job}
     for source in job["upgrade_from"]:
         output("git", "merge-base", "--is-ancestor", source["sha"], job["sha"])
@@ -162,12 +214,19 @@ def assemble(job, dest):
         asset = f"logsentry-{b.build_id(job)}-{p}.tar.gz"
         require(pkg["asset"] == asset and (dest/asset).stat().st_size == pkg["bytes"] <= 64 << 20)
         require(b.digest((dest/asset).read_bytes()) == pkg["sha256"])
+        bootstrap = f"bootstrap-{b.build_id(job)}-{p}.tar.gz"
         proof = {"job": job, "platform": p, "sha256": pkg["sha256"],
+                 "bootstrap": b.digest((dest/bootstrap).read_bytes()),
                  "sbom": b.digest((dest/(p+".sbom.json")).read_bytes())}
         for tier in ("minimum", "patched"):
             evidence = b.decode((dest/f"{p}.{tier}.json").read_bytes())
-            require(evidence == {"job": job, "platform": p, "tier": tier, "sha256": pkg["sha256"],
-                                 "passed": ["load", "config", "control", "upgrade", "rollback"]})
+            prev = b.decode(os.environ["PREVIOUS"])
+            require(evidence == {"identity": identity, "platform": p, "tier": tier, "sha256": pkg["sha256"],
+                                 "bootstrap": proof["bootstrap"],
+                                 "previous": evidence["previous"], "previous_manifest": prev["manifest"],
+                                 "passed": ["fresh", "prefetch-repair", "reinstall", "bridge", "approval", "commit", "receipt",
+                                            "rollback-denied", "rollback", "high-water", "no-compiler"]})
+            require(all(evidence["previous"][k] == prev[k] for k in ("sha", "recipe", "build_seq")))
             proof[tier] = evidence
         pkg["evidence_sha256"] = b.digest(encode(proof))
         (dest/(p+".proof.json")).write_bytes(encode(proof))
@@ -180,9 +239,9 @@ def assemble(job, dest):
 if __name__ == "__main__":
     os.environ["LC_ALL"] = "C"
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("plan", "record", "pack", "assemble"))
+    parser.add_argument("action", choices=("plan", "record", "pack", "prepare", "assemble"))
     parser.add_argument("args", nargs="+")
     args = parser.parse_args()
-    if args.action in ("pack", "assemble"):
+    if args.action in ("pack", "prepare", "assemble"):
         args.args[0] = b.decode(args.args[0])
     globals()[args.action](*args.args)
