@@ -193,6 +193,9 @@ def test(work, os_id, tier):
     key = b.digest((ETC/"redaction.key").read_bytes())
     phase("preserving reinstall")
     execute("sh", ROOT/"scripts/uninstall.sh")
+    for timer in ("logsentry.timer", "logsentry-notify.timer"):
+        state = s.run("systemctl", "show", "-p", "ActiveState", "--value", timer)
+        require(state.strip() == b"inactive", f"{timer} was not stopped by uninstall")
     quick(archive, "stable")
     require(identity() == expected and b.digest(s.CONFIG.read_bytes()) == initial
             and b.digest((ETC/"redaction.key").read_bytes()) == key)

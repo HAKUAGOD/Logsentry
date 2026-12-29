@@ -54,11 +54,23 @@ for timer in /etc/systemd/system/logsentry-job-*.timer; do
   systemctl stop "$unit.service" || true
   rm -f -- "$timer" "/etc/systemd/system/$unit.service"
 done
-systemctl disable --now logsentry-update-gate.service logsentry-prefetch.timer logsentry-prefetch.service logsentry-update-recover.service 2>/dev/null || true
-systemctl disable --now logsentry.service logsentry.timer logsentry-notify.service logsentry-notify.timer \
-  logsentry-control-broker.service logsentry-control-broker.socket logsentry-control-agent.service \
-  logsentry-approvald.service logsentry-gatewayd.service \
-  logsentry-bot.service logsentry-privileged.service logsentry-now.service 2>/dev/null || true
+# A missing legacy unit can cause disable --now to skip the entire stop job.
+# Stop the installed set explicitly before deleting any unit files.
+set --
+for unit in logsentry.timer logsentry-notify.timer logsentry-prefetch.timer \
+    logsentry.service logsentry-notify.service logsentry-control-broker.socket \
+    logsentry-control-broker.service logsentry-control-agent.service \
+    logsentry-approvald.service logsentry-gatewayd.service logsentry-update-gate.service \
+    logsentry-prefetch.service logsentry-update-recover.service \
+    logsentry-bot.service logsentry-privileged.service logsentry-now.service; do
+  if test -f "/etc/systemd/system/$unit"; then
+    set -- "$@" "$unit"
+  fi
+done
+if test "$#" -gt 0; then
+  systemctl stop "$@"
+  systemctl disable --no-reload "$@" 2>/dev/null || true
+fi
 for path in $paths; do
   case "$path" in
     /usr/bin/logsentry|/usr/bin/logsentryctl|/usr/bin/logsentry-control|\

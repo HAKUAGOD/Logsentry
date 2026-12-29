@@ -181,6 +181,20 @@ class UpdateTest(unittest.TestCase):
             switch.check_cpu("ubuntu-26.04-amd64", {"sse2"})
         switch.check_cpu("ubuntu-26.04-amd64", set("sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm".split()))
 
+    def test_timer_inventory_ignores_only_unloaded_inactive_jobs(self):
+        def props(*args):
+            if args[1] == "list-units":
+                return b"logsentry-job-old.timer not-found inactive dead\n"
+            if args[-1] == "logsentry-job-old.timer":
+                return b"LoadState=not-found\nActiveState=inactive\n"
+            return b"LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"
+        with patch.object(switch, "run", side_effect=props):
+            self.assertEqual(switch.units(), {})
+        for state in (b"failed", b"activating"):
+            with patch.object(switch, "run", return_value=b"LoadState=loaded\nActiveState="+state+b"\n"):
+                with self.assertRaises(ValueError):
+                    switch.units()
+
     def test_interval_recovery_and_scope(self):
         self.assertTrue(switch.missed({"due": 25, "last": 10}, 10, 30))
         self.assertFalse(switch.missed({"due": 25, "last": 10}, 26, 30))

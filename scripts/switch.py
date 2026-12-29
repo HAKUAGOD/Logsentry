@@ -456,8 +456,10 @@ def units():
     for unit in SERVICES + [line.split()[0] for line in timers if line.strip()]:
         props = run("systemctl", "show", "-p", "ActiveState,UnitFileState,LoadState", unit).decode()
         info = dict(line.split("=", 1) for line in props.splitlines())
+        if unit.endswith(".timer") and info["LoadState"] == "not-found" and info["ActiveState"] == "inactive":
+            continue
         require(info["LoadState"] in ("loaded", "masked") and info["ActiveState"] in ("active", "inactive"),
-                "inconsistent service state")
+                f"inconsistent service state: {unit} {info['LoadState']} {info['ActiveState']}")
         if info["ActiveState"] == "active":
             require(info["LoadState"] == "loaded")
             snapshot[unit] = info["UnitFileState"]
