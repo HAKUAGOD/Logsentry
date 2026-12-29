@@ -144,7 +144,10 @@ jobs:
       - run: |
           chmod +x dist/drill dist/ls-switch
           python3 -IB packaging/release.py prepare "$BUNDLE" dist "$PREVIOUS" "$PLATFORM"
-      - run: bash packaging/hosted.sh vm
+      - name: Boot the target with the workflow's pinned VM runner
+        run: |
+          git show "$GITHUB_SHA:packaging/hosted.sh" > packaging/hosted.sh
+          bash packaging/hosted.sh vm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: proof-${{ matrix.platform }}-${{ matrix.tier }}

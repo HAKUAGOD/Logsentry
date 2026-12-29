@@ -120,19 +120,28 @@ EOF
       -machine accel=kvm:tcg -cpu Nehalem -smp 2 -m 2048 -nic none \
       -drive file=system.img,format=raw,if=virtio -kernel "$kernel" -initrd "$initrd" \
       -append 'root=/dev/vda rw console=ttyS0 panic=-1 systemd.unit=logsentry-drill.target'
-    sudo debugfs -R 'cat /passed.json' system.img >"$PLATFORM.$TIER.json"
+    sudo debugfs -R 'cat /passed.json' system.img |
+      jq -e --arg runner "$GITHUB_SHA" --arg digest "$(sha256sum packaging/hosted.sh | cut -d' ' -f1)" \
+        '. + {runner: $runner, runner_sha256: $digest}' >"$PLATFORM.$TIER.json"
     jq -e '.passed | length == 11' "$PLATFORM.$TIER.json"
     ;;
   guest)
     test "$(cat /proc/1/comm)" = systemd && grep -qw systemd.unit=logsentry-drill.target /proc/cmdline
     trap 'systemctl poweroff --no-block' EXIT
+    trap 'echo "Release VM failed at line $LINENO" >&2' ERR
     # systemd-run --wait needs the system bus even under our minimal target.
     test -S /run/dbus/system_bus_socket
     systemctl is-active dbus.service
-    # Offline VM. Synchronize its kernel to the runner's virtual RTC.
+    # QEMU has no network. Synchronize from the runner's virtual RTC.
+    # Setting the time alone leaves the kernel maximum error at 16 s.
     rtc=$(cat /sys/class/rtc/rtc0/since_epoch)
     date -u --set="@$rtc"
-    adjtimex --status 0
+    delta=$(( $(date -u +%s) - $(cat /sys/class/rtc/rtc0/since_epoch) ))
+    test "$delta" -ge -1
+    test "$delta" -le 1
+    adjtimex --status 0 --maxerror 2000000 --esterror 1000000
+    sleep 1
+    timedatectl show -p NTPSynchronized
     test "$(timedatectl show -p NTPSynchronized --value)" = yes
     echo "$PLATFORM:$TIER" >/run/logsentry-release-test
     python3 -IB packaging/vm-test.py dist "$PLATFORM" "$TIER" > /result.json

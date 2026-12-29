@@ -222,6 +222,8 @@ def assemble(job, dest):
             evidence = b.decode((dest/f"{p}.{tier}.json").read_bytes())
             prev = b.decode(os.environ["PREVIOUS"])
             require(evidence == {"identity": identity, "platform": p, "tier": tier, "sha256": pkg["sha256"],
+                                 "runner": os.environ["GITHUB_SHA"],
+                                 "runner_sha256": b.digest(Path("packaging/hosted.sh").read_bytes()),
                                  "bootstrap": proof["bootstrap"],
                                  "previous": evidence["previous"], "previous_manifest": prev["manifest"],
                                  "passed": ["fresh", "prefetch-repair", "reinstall", "bridge", "approval", "commit", "receipt",
